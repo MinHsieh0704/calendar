@@ -1,8 +1,5 @@
-# Generated wallpaper image — re-created on every render
-data
-
-# Personal calendar data: uncomment if you'd rather not commit your events
-# data/events-*.json
+# All calendar data (generated wallpaper image + personal event JSON) stays local
+data/
 
 # Claude Code local/personal files
 CLAUDE.local.md

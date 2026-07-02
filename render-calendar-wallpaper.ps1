@@ -142,7 +142,9 @@ $rows = 6
 $cellW = ($width - 2 * $marginX) / $cols
 $cellH = ($gridBottom - $gridTop) / $rows
 
-$titleText = "{0:yyyy} 年 {0:M} 月" -f $Month
+# Use {0:%M} not {0:M}: a lone "M" is .NET's MonthDay pattern (e.g. "8月1日"),
+# whereas "%M" is the numeric month.
+$titleText = "{0:yyyy} 年 {0:%M} 月" -f $Month
 $graphics.DrawString($titleText, $fontTitle, $brushWhite, $marginX, $marginTop)
 
 $weekdays = @("日","一","二","三","四","五","六")
@@ -160,7 +162,9 @@ $today = Get-Date
 for ($day = 1; $day -le $daysInMonth; $day++) {
     $index = $startCol + $day - 1
     $col = $index % 7
-    $row = [int]($index / 7)
+    # Use Floor, not [int] casting: [int] rounds to nearest (banker's rounding),
+    # which would push index 4/5/6 into row 1 instead of row 0.
+    $row = [int][math]::Floor($index / 7)
 
     $x = $marginX + $col * $cellW
     $y = $gridTop + $row * $cellH
