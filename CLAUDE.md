@@ -8,15 +8,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A Windows desktop-calendar-wallpaper tool: four standalone PowerShell scripts, no build system and no package manager.
+A Windows desktop-calendar-wallpaper tool: five standalone PowerShell scripts, no build system and no package manager.
 
-- `render-calendar-wallpaper.ps1` — draws a monthly calendar image and sets it as the desktop wallpaper (only when rendering the current real-world month). Applies the saved size/position from `data/settings.json` via a GDI+ world transform.
-- `edit-calendar-settings.ps1` — interactive WinForms dialog to add/delete events **and** to set the calendar's size/position **and colors** (background, text, today-focus, plus a background photo) on the wallpaper ("桌布設定" button); saves to JSON and triggers a wallpaper refresh.
+- `render-calendar-wallpaper.ps1` — draws a monthly calendar image and sets it as the desktop wallpaper (only when rendering the current real-world month). Applies the saved size/position from `data/settings.json` via a GDI+ world transform, and highlights Taiwan holidays/weekends (red day number + holiday name + highlight bar) using the offline `data/holidays-yyyy.json` table.
+- `edit-calendar-settings.ps1` — interactive WinForms dialog to add/delete events **and** to set the calendar's size/position **and colors** (background, text, today-focus, holiday-focus, plus a background photo) on the wallpaper ("桌布設定" button); saves to JSON and triggers a wallpaper refresh.
+- `update-holidays.ps1` — **run on a machine WITH internet**; downloads the Taiwan holiday table for the current + next year into `data/holidays-yyyy.json`. The offline render machine only reads those files (render itself never touches the network), so run this here and ship/commit the JSON.
 - `register-scheduled-tasks.ps1` / `unregister-scheduled-tasks.ps1` — create/remove per-user Scheduled Tasks that re-render at logon and daily at 00:05.
 
 ## Critical: duplicated shared helpers
 
-`render-calendar-wallpaper.ps1` and `edit-calendar-settings.ps1` each define their **own copies** of `Get-MonthFilePath`, `Normalize-EventItem`, `Load-MonthEvents`, `Convert-HexToColor`, `Test-HexColor`, and the settings helpers `Get-DefaultSettings`, `Normalize-Settings`, `Load-Settings`. These are intentionally not shared. Any change to one copy (schema, default color, default settings, clamping, path logic) must be mirrored in the other, or the render and edit paths will diverge. (`Save-Settings` lives only in `edit-calendar-settings.ps1`; the render script never writes settings.)
+`render-calendar-wallpaper.ps1` and `edit-calendar-settings.ps1` each define their **own copies** of `Get-MonthFilePath`, `Normalize-EventItem`, `Load-MonthEvents`, `Convert-HexToColor`, `Test-HexColor`, and the settings helpers `Get-DefaultSettings`, `Normalize-Settings`, `Load-Settings`. These are intentionally not shared. Any change to one copy (schema, default color, default settings, clamping, path logic) must be mirrored in the other, or the render and edit paths will diverge. (`Save-Settings` lives only in `edit-calendar-settings.ps1`; the render script never writes settings. `Load-Holidays` lives only in `render-calendar-wallpaper.ps1` — the edit dialog never reads the holiday table, so it is deliberately not duplicated.)
 
 The two scripts must live in the **same folder** — they resolve `data/` and each other via `$PSScriptRoot`.
 
@@ -24,12 +25,14 @@ The two scripts must live in the **same folder** — they resolve `data/` and ea
 
 Events are stored one JSON file per month at `data/events-yyyy-MM.json`, keyed by `yyyy-MM-dd` date string, each value an array of `{ text, color }` objects (`color` is `#RRGGBB`). Legacy plain-string entries are still accepted on read via `Normalize-EventItem` — preserve that backward compatibility. Files are read and written as UTF-8.
 
-Wallpaper layout and colors are stored at `data/settings.json`: `{ scalePercent (20–100), hAnchor (left|center|right), vAnchor (top|middle|bottom), offsetX, offsetY, backgroundColor, textColor, focusColor }`. Missing/invalid fields fall back to defaults (100 / center / middle / 0 / 0 / `transparent` / `#FFFFFF` / `#FF4500`); the layout defaults reproduce the original full-screen render, and the color defaults reproduce the original white-on-dark look. A missing file is treated as all-defaults.
+Wallpaper layout and colors are stored at `data/settings.json`: `{ scalePercent (20–100), hAnchor (left|center|right), vAnchor (top|middle|bottom), offsetX, offsetY, backgroundColor, textColor, focusColor, holidayColor }`. Missing/invalid fields fall back to defaults (100 / center / middle / 0 / 0 / `transparent` / `#FFFFFF` / `#FF4500` / `#E53935`); the layout defaults reproduce the original full-screen render, and the color defaults reproduce the original white-on-dark look. A missing file is treated as all-defaults.
 
 - `backgroundColor` is either the literal `transparent` or a `#RRGGBB` solid fill. When `transparent`, the calendar is composited over a background photo instead of a solid fill; when no photo is available it falls back to the original dark `#181818`.
-- `textColor` colors the month/year title and the day numbers. `focusColor` colors today's day number and is reused at reduced alpha (80/255) for the highlight bar behind it. The weekday header row (日 一 二 …) intentionally stays a fixed gray.
+- `textColor` colors the month/year title and the day numbers. `focusColor` colors today's day number and is reused at reduced alpha (80/255) for the highlight bar behind it. `holidayColor` does the same (day number + holiday-name label + reduced-alpha highlight bar) for holidays and weekends. The weekday header row (日 一 二 …) intentionally stays a fixed gray. Today's styling takes precedence over the holiday styling when a day is both.
 
 The background photo is a separate data file `data/base_wallpaper.img` (never part of `settings.json`, so the render script doesn't write settings). It is written two ways: the render script auto-captures the current desktop wallpaper into it (skipping our own render), and the edit dialog's "背景圖片 選擇…/清除" controls copy/remove it. `Image.FromStream` sniffs the format from content, so the fixed `.img` extension is fine.
+
+Holiday data lives one file per year at `data/holidays-yyyy.json`, the raw [TaiwanCalendar](https://github.com/ruyut/TaiwanCalendar) array of `{ date:"yyyyMMdd", week, isHoliday, description }` (source: `https://cdn.jsdelivr.net/gh/ruyut/TaiwanCalendar/data/YYYY.json`). `update-holidays.ps1` fetches it; `render-calendar-wallpaper.ps1`'s `Load-Holidays` reads it offline into a `yyyy-MM-dd → {isHoliday, description}` map. A day is holiday-styled when its record has `isHoliday=true` (so a make-up workday **補班**, `isHoliday=false`, is correctly *not* highlighted even though it falls on a weekend); the `description` supplies the name label. When the year's file is missing, the render degrades to a plain weekend rule (Sun/Sat columns). Unlike the other data files, `data/holidays-*.json` is **committed** (`.gitignore` re-includes it) so the offline machine receives it.
 
 ## Runtime facts
 
@@ -38,4 +41,4 @@ The background photo is a separate data file `data/base_wallpaper.img` (never pa
 
 ## Verifying changes
 
-There is no test framework. Verify by running the scripts directly, e.g. `powershell.exe -ExecutionPolicy Bypass -File render-calendar-wallpaper.ps1` (pass `-Month` to preview another month without touching the wallpaper), and by opening `edit-calendar-settings.ps1` to exercise the dialog.
+There is no test framework. Verify by running the scripts directly, e.g. `powershell.exe -ExecutionPolicy Bypass -File render-calendar-wallpaper.ps1` (pass `-Month` to preview another month without touching the wallpaper — e.g. `-Month 2026-02-01` shows the 春節 holidays), and by opening `edit-calendar-settings.ps1` to exercise the dialog. Rendering a year whose `data/holidays-yyyy.json` is absent exercises the weekend-only fallback. Scripts are UTF-8 **with BOM** so Windows PowerShell parses the Traditional Chinese correctly; keep the BOM when creating/editing `.ps1` files (`.cmd` launchers stay ASCII-only and BOM-less).

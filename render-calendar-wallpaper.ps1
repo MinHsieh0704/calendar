@@ -116,6 +116,39 @@ function Load-MonthEvents([DateTime]$date) {
     }
 }
 
+# Load the pre-fetched Taiwan holiday table for the given month's year. Reads the
+# offline data\holidays-yyyy.json produced by update-holidays.ps1 - this render script
+# NEVER performs network I/O (the target machine is offline; a network call would just
+# stall the logon task). Returns a hashtable keyed by yyyy-MM-dd whose values expose
+# .isHoliday (bool) and .description (string). A missing/invalid file yields an empty
+# table, so the render falls back to the plain weekend rule. Not shared with the edit
+# script (render-only), so unlike the settings helpers it is not duplicated there.
+function Load-Holidays([DateTime]$date) {
+    $path = Join-Path $DataFolder ("holidays-{0:yyyy}.json" -f $date)
+    if (-not (Test-Path $path)) { return @{} }
+    try {
+        $json = Get-Content -Path $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return @{} }
+        $arr = $json | ConvertFrom-Json
+        $result = @{}
+        foreach ($entry in @($arr)) {
+            if (-not ($entry.PSObject.Properties.Name -contains 'date')) { continue }
+            $raw = [string]$entry.date          # "YYYYMMDD"
+            if ($raw.Length -ne 8) { continue }
+            $key = "{0}-{1}-{2}" -f $raw.Substring(0,4), $raw.Substring(4,2), $raw.Substring(6,2)
+            $desc = ""
+            if ($entry.PSObject.Properties.Name -contains 'description') { $desc = [string]$entry.description }
+            $isH = $false
+            if ($entry.PSObject.Properties.Name -contains 'isHoliday') { $isH = [bool]$entry.isHoliday }
+            $result[$key] = [PSCustomObject]@{ isHoliday = $isH; description = $desc }
+        }
+        return $result
+    } catch {
+        Write-Warning "Failed to read $path, holidays fall back to weekends only. Error: $_"
+        return @{}
+    }
+}
+
 # Convert a "#RRGGBB" hex string into a System.Drawing.Color. Falls back to
 # DeepSkyBlue if the string is missing or malformed.
 function Convert-HexToColor([string]$hex) {
@@ -155,6 +188,7 @@ function Get-DefaultSettings {
         backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
         textColor       = '#FFFFFF'     # month/year title + day numbers
         focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
+        holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
     }
 }
 
@@ -197,6 +231,10 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'focusColor') -and (Test-HexColor ([string]$raw.focusColor))) {
         $fc = [string]$raw.focusColor
     }
+    $hc = $d.holidayColor
+    if (($raw.PSObject.Properties.Name -contains 'holidayColor') -and (Test-HexColor ([string]$raw.holidayColor))) {
+        $hc = [string]$raw.holidayColor
+    }
 
     return [PSCustomObject]@{
         scalePercent    = $scale
@@ -207,6 +245,7 @@ function Normalize-Settings($raw) {
         backgroundColor = $bg
         textColor       = $tc
         focusColor      = $fc
+        holidayColor    = $hc
     }
 }
 
@@ -253,6 +292,7 @@ $graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearType
 
 $events = Load-MonthEvents $Month
 $settings = Load-Settings
+$holidays = Load-Holidays $Month
 
 # --- Background: a solid color, or (when 'transparent') the saved background
 #     photo with the calendar composited on top. Drawn here in screen
@@ -289,6 +329,7 @@ $fontTitle    = New-Object System.Drawing.Font("Microsoft JhengHei", 54, [System
 $fontHeader   = New-Object System.Drawing.Font("Microsoft JhengHei", 22, [System.Drawing.FontStyle]::Bold)
 $fontDay      = New-Object System.Drawing.Font("Microsoft JhengHei", 24)
 $fontDayToday = New-Object System.Drawing.Font("Microsoft JhengHei", 24, [System.Drawing.FontStyle]::Bold)
+$fontDayHoliday = New-Object System.Drawing.Font("Microsoft JhengHei", 24, [System.Drawing.FontStyle]::Bold)
 $fontEvent    = New-Object System.Drawing.Font("Microsoft JhengHei", 12)
 
 # Title + day-number text use the configurable text color; the weekday header
@@ -307,6 +348,13 @@ $penGrid = New-Object System.Drawing.Pen($gridColor, 1)
 
 $todayHighlightColor = [System.Drawing.Color]::FromArgb(80, $focusColor.R, $focusColor.G, $focusColor.B)
 $brushTodayHighlight = New-Object System.Drawing.SolidBrush($todayHighlightColor)
+
+# Holiday focus color: the day number + name label are drawn opaque; the highlight bar
+# behind the number reuses it at reduced alpha (80/255), mirroring the today treatment.
+$holidayColor = Convert-HexToColor $settings.holidayColor
+$brushHoliday = New-Object System.Drawing.SolidBrush($holidayColor)
+$holidayHighlightColor = [System.Drawing.Color]::FromArgb(80, $holidayColor.R, $holidayColor.G, $holidayColor.B)
+$brushHolidayHighlight = New-Object System.Drawing.SolidBrush($holidayHighlightColor)
 
 # The calendar is laid out against a "native" canvas the size of the full
 # screen (this reproduces the original full-screen layout). The world transform
@@ -379,32 +427,59 @@ for ($day = 1; $day -le $daysInMonth; $day++) {
 
     $graphics.DrawRectangle($penGrid, $x, $y, $cellW, $cellH)
 
+    $dateKey = "{0:yyyy-MM-dd}" -f (Get-Date -Year $firstDay.Year -Month $firstDay.Month -Day $day)
     $isToday = ($today.Year -eq $firstDay.Year -and $today.Month -eq $firstDay.Month -and $today.Day -eq $day)
-    $useFont = if ($isToday) { $fontDayToday } else { $fontDay }
-    $useBrush = if ($isToday) { $brushToday } else { $brushText }
 
+    # Holiday / weekend focus. When a holiday record exists, trust its isHoliday flag
+    # (so a make-up workday 補班 on a Saturday is correctly NOT treated as a holiday);
+    # only fall back to the plain weekend rule (col 0/6 = Sun/Sat) when no record is
+    # available offline.
+    $holidayRec = if ($holidays.ContainsKey($dateKey)) { $holidays[$dateKey] } else { $null }
+    if ($holidayRec) {
+        $isHolidayDay = [bool]$holidayRec.isHoliday
+    } else {
+        $isHolidayDay = ($col -eq 0 -or $col -eq 6)
+    }
+
+    # Today takes visual precedence over the holiday styling.
     if ($isToday) {
+        $useFont = $fontDayToday; $useBrush = $brushToday
         $graphics.FillRectangle($brushTodayHighlight, $x, $y, $cellW, 40)
+    } elseif ($isHolidayDay) {
+        $useFont = $fontDayHoliday; $useBrush = $brushHoliday
+        $graphics.FillRectangle($brushHolidayHighlight, $x, $y, $cellW, 40)
+    } else {
+        $useFont = $fontDay; $useBrush = $brushText
     }
 
     $graphics.DrawString("$day", $useFont, $useBrush, $x + 8, $y + 4)
 
-    $dateKey = "{0:yyyy-MM-dd}" -f (Get-Date -Year $firstDay.Year -Month $firstDay.Month -Day $day)
+    # Holiday name label (e.g. 春節, 國慶日). Only for real holidays with a description;
+    # drawn as the first body line in the holiday color, pushing user events down one row.
+    $bodyLine = 0
+    if ($holidayRec -and $holidayRec.isHoliday -and -not [string]::IsNullOrWhiteSpace($holidayRec.description)) {
+        $hname = [string]$holidayRec.description
+        if ($hname.Length -gt 12) { $hname = $hname.Substring(0,12) + "…" }
+        $graphics.DrawString($hname, $fontEvent, $brushHoliday, $x + 8, $y + 44)
+        $bodyLine = 1
+    }
+
     if ($events.ContainsKey($dateKey) -and $events[$dateKey].Count -gt 0) {
         $dayEvents = $events[$dateKey]
-        $maxLines = [Math]::Min(3, $dayEvents.Count)
+        # Keep the cell body to at most 3 lines total, reserving the holiday-name line.
+        $maxLines = [Math]::Min(3 - $bodyLine, $dayEvents.Count)
         for ($i = 0; $i -lt $maxLines; $i++) {
             $eventItem = $dayEvents[$i]
             $text = [string]$eventItem.text
             if ($text.Length -gt 12) { $text = $text.Substring(0,12) + "…" }
             $eventColor = Convert-HexToColor $eventItem.color
             $eventBrush = New-Object System.Drawing.SolidBrush($eventColor)
-            $ey = $y + 44 + ($i * 20)
+            $ey = $y + 44 + (($i + $bodyLine) * 20)
             $graphics.DrawString("• $text", $fontEvent, $eventBrush, $x + 8, $ey)
             $eventBrush.Dispose()
         }
         if ($dayEvents.Count -gt $maxLines) {
-            $ey = $y + 44 + ($maxLines * 20)
+            $ey = $y + 44 + (($maxLines + $bodyLine) * 20)
             $graphics.DrawString("+$($dayEvents.Count - $maxLines) 項", $fontEvent, $brushGray, $x + 8, $ey)
         }
     }

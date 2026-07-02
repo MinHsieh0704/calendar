@@ -176,6 +176,7 @@ function Get-DefaultSettings {
         backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
         textColor       = '#FFFFFF'     # month/year title + day numbers
         focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
+        holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
     }
 }
 
@@ -218,6 +219,10 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'focusColor') -and (Test-HexColor ([string]$raw.focusColor))) {
         $fc = [string]$raw.focusColor
     }
+    $hc = $d.holidayColor
+    if (($raw.PSObject.Properties.Name -contains 'holidayColor') -and (Test-HexColor ([string]$raw.holidayColor))) {
+        $hc = [string]$raw.holidayColor
+    }
 
     return [PSCustomObject]@{
         scalePercent    = $scale
@@ -228,6 +233,7 @@ function Normalize-Settings($raw) {
         backgroundColor = $bg
         textColor       = $tc
         focusColor      = $fc
+        holidayColor    = $hc
     }
 }
 
@@ -401,6 +407,7 @@ function Show-WallpaperSettingsDialog {
         bg       = if ($current.backgroundColor -eq 'transparent') { '#181818' } else { $current.backgroundColor }
         text     = $current.textColor
         focus    = $current.focusColor
+        holiday  = $current.holidayColor
         newImage = $null   # $null = leave base photo as-is; '__CLEAR__' = remove it; else a source path to copy in
     }
 
@@ -441,7 +448,7 @@ function Show-WallpaperSettingsDialog {
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "桌布設定 (尺寸/位置/顏色)"
-    $dlg.Size = New-Object System.Drawing.Size(380, 610)
+    $dlg.Size = New-Object System.Drawing.Size(380, 680)
     $dlg.StartPosition = 'CenterScreen'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -615,16 +622,25 @@ function Show-WallpaperSettingsDialog {
     $focusHint.ForeColor = [System.Drawing.Color]::Gray
     $dlg.Controls.Add($focusHint)
 
+    $holidayRow = Add-ColorRow $dlg "假日焦點顏色" 502 $st 'holiday'
+
+    $holidayHint = New-Object System.Windows.Forms.Label
+    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期、節日名稱與半透明底色。"
+    $holidayHint.Location = New-Object System.Drawing.Point(15, 536)
+    $holidayHint.Size = New-Object System.Drawing.Size(350, 34)
+    $holidayHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($holidayHint)
+
     $okButton = New-Object System.Windows.Forms.Button
     $okButton.Text = "確定"
-    $okButton.Location = New-Object System.Drawing.Point(95, 524)
+    $okButton.Location = New-Object System.Drawing.Point(95, 592)
     $okButton.Size = New-Object System.Drawing.Size(90, 32)
     $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($okButton)
 
     $cancelButton = New-Object System.Windows.Forms.Button
     $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(205, 524)
+    $cancelButton.Location = New-Object System.Drawing.Point(205, 592)
     $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
     $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($cancelButton)
@@ -645,6 +661,7 @@ function Show-WallpaperSettingsDialog {
             backgroundColor = $bgFinal
             textColor       = $st.text
             focusColor      = $st.focus
+            holidayColor    = $st.holiday
         }
         Save-Settings $newSettings
 
