@@ -24,11 +24,38 @@
 #>
 
 param(
-    [DateTime]$Month = (Get-Date)
+    [DateTime]$Month = (Get-Date),
+    [switch]$HideConsole
 )
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
+# When launched hidden (double-click .cmd / scheduled task / background refresh),
+# hide the console window this process inherited from cmd so no black box shows.
+# A brief flash may remain while cmd + PowerShell start up. Manual/preview runs
+# omit -HideConsole so their Write-Host output stays visible.
+if ($HideConsole) {
+    if (-not ('CalWidget.Win32Console' -as [type])) {
+        Add-Type -Namespace CalWidget -Name Win32Console -MemberDefinition @"
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+"@
+    }
+    $__hwnd = [CalWidget.Win32Console]::GetConsoleWindow()
+    if ($__hwnd -ne [IntPtr]::Zero) {
+        [CalWidget.Win32Console]::ShowWindow($__hwnd, 0) | Out-Null  # 0 = SW_HIDE
+    }
+}
+
+# Surface any terminating error as a popup. The .cmd launcher no longer keeps a
+# console open (it would hang behind the now-hidden window), so this MessageBox
+# is the sole error notification. Only terminating errors trigger it, matching the
+# old `errorlevel 1` behavior; Write-Warning graceful-degradation paths stay silent.
+trap {
+    [System.Windows.Forms.MessageBox]::Show("月曆桌布更新失敗:`n`n$_", "桌面月曆", 'OK', 'Error') | Out-Null
+    exit 1
+}
 
 # ------------------------------------------------------------------
 # Shared configuration - must match edit-calendar-settings.ps1

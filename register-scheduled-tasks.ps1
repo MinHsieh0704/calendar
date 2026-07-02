@@ -30,7 +30,7 @@ if (-not (Test-Path $RenderScript)) {
 
 try {
     $action = New-ScheduledTaskAction -Execute "powershell.exe" `
-        -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RenderScript`""
+        -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RenderScript`" -HideConsole"
 
     $logonTrigger = New-ScheduledTaskTrigger -AtLogOn
     $dailyTrigger = New-ScheduledTaskTrigger -Daily -At "00:05"

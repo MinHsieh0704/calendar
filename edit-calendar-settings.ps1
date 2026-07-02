@@ -23,8 +23,38 @@
     Must be placed in the same folder as render-calendar-wallpaper.ps1.
 #>
 
+param(
+    [switch]$HideConsole
+)
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
+# When launched hidden (double-click .cmd), hide the console window this process
+# inherited from cmd so only the settings dialog shows, no black box behind it.
+# A brief flash may remain while cmd + PowerShell start up. (Mirror of the block
+# in render-calendar-wallpaper.ps1 - keep both in sync.)
+if ($HideConsole) {
+    if (-not ('CalWidget.Win32Console' -as [type])) {
+        Add-Type -Namespace CalWidget -Name Win32Console -MemberDefinition @"
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+"@
+    }
+    $__hwnd = [CalWidget.Win32Console]::GetConsoleWindow()
+    if ($__hwnd -ne [IntPtr]::Zero) {
+        [CalWidget.Win32Console]::ShowWindow($__hwnd, 0) | Out-Null  # 0 = SW_HIDE
+    }
+}
+
+# Surface any top-level terminating error (e.g. building the dialog fails) as a
+# popup. The .cmd launcher no longer keeps a console open, so this MessageBox is
+# the sole notification for such failures. In-dialog errors keep their own
+# MessageBox handling below. Only terminating errors trigger this.
+trap {
+    [System.Windows.Forms.MessageBox]::Show("設定視窗發生錯誤:`n`n$_", "桌面月曆", 'OK', 'Error') | Out-Null
+    exit 1
+}
 
 # ------------------------------------------------------------------
 # Shared configuration - must match render-calendar-wallpaper.ps1
@@ -102,7 +132,7 @@ function Invoke-WallpaperRefresh([DateTime]$date) {
     $today = Get-Date
     if ($date.Year -eq $today.Year -and $date.Month -eq $today.Month) {
         Start-Process -FilePath "powershell.exe" `
-            -ArgumentList "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RenderScript`"" `
+            -ArgumentList "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RenderScript`" -HideConsole" `
             -WindowStyle Hidden
     }
 }

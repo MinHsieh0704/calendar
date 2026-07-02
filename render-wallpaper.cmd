@@ -16,13 +16,7 @@ rem as commands on Big5/GBK systems. Chinese belongs in the .ps1 UI, not
 rem here.
 rem ------------------------------------------------------------------
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0render-calendar-wallpaper.ps1"
-
-rem On success PowerShell returns 0 and this window closes; on failure
-rem keep the window open so the error stays readable.
-if errorlevel 1 (
-    echo.
-    echo Render failed. Error level: %errorlevel%
-    echo Please screenshot the message above and report it.
-    pause
-)
+rem -HideConsole makes the script hide this window on startup (brief flash only).
+rem On failure the script pops up a MessageBox itself, so there is no errorlevel/
+rem pause block here - a pause would hang invisibly behind the hidden window.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0render-calendar-wallpaper.ps1" -HideConsole
