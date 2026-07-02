@@ -10,19 +10,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A Windows desktop-calendar-wallpaper tool: four standalone PowerShell scripts, no build system and no package manager.
 
-- `render-calendar-wallpaper.ps1` — draws a monthly calendar image and sets it as the desktop wallpaper (only when rendering the current real-world month).
-- `edit-calendar-events.ps1` — interactive WinForms dialog to add/delete events; saves to JSON and triggers a wallpaper refresh.
+- `render-calendar-wallpaper.ps1` — draws a monthly calendar image and sets it as the desktop wallpaper (only when rendering the current real-world month). Applies the saved size/position from `data/settings.json` via a GDI+ world transform.
+- `edit-calendar-settings.ps1` — interactive WinForms dialog to add/delete events **and** to set the calendar's size/position on the wallpaper ("桌布設定" button); saves to JSON and triggers a wallpaper refresh.
 - `register-scheduled-tasks.ps1` / `unregister-scheduled-tasks.ps1` — create/remove per-user Scheduled Tasks that re-render at logon and daily at 00:05.
 
 ## Critical: duplicated shared helpers
 
-`render-calendar-wallpaper.ps1` and `edit-calendar-events.ps1` each define their **own copies** of `Get-MonthFilePath`, `Normalize-EventItem`, `Load-MonthEvents`, and `Convert-HexToColor`. These are intentionally not shared. Any change to one copy (schema, default color, path logic) must be mirrored in the other, or the render and edit paths will diverge.
+`render-calendar-wallpaper.ps1` and `edit-calendar-settings.ps1` each define their **own copies** of `Get-MonthFilePath`, `Normalize-EventItem`, `Load-MonthEvents`, `Convert-HexToColor`, and the settings helpers `Get-DefaultSettings`, `Normalize-Settings`, `Load-Settings`. These are intentionally not shared. Any change to one copy (schema, default color, default settings, clamping, path logic) must be mirrored in the other, or the render and edit paths will diverge. (`Save-Settings` lives only in `edit-calendar-settings.ps1`; the render script never writes settings.)
 
 The two scripts must live in the **same folder** — they resolve `data/` and each other via `$PSScriptRoot`.
 
 ## Data format
 
 Events are stored one JSON file per month at `data/events-yyyy-MM.json`, keyed by `yyyy-MM-dd` date string, each value an array of `{ text, color }` objects (`color` is `#RRGGBB`). Legacy plain-string entries are still accepted on read via `Normalize-EventItem` — preserve that backward compatibility. Files are read and written as UTF-8.
+
+Wallpaper layout is stored at `data/settings.json`: `{ scalePercent (20–100), hAnchor (left|center|right), vAnchor (top|middle|bottom), offsetX, offsetY }`. Missing/invalid fields fall back to defaults (100 / center / middle / 0 / 0), which reproduce the original full-screen render. A missing file is treated as all-defaults.
 
 ## Runtime facts
 
@@ -31,4 +33,4 @@ Events are stored one JSON file per month at `data/events-yyyy-MM.json`, keyed b
 
 ## Verifying changes
 
-There is no test framework. Verify by running the scripts directly, e.g. `powershell.exe -ExecutionPolicy Bypass -File render-calendar-wallpaper.ps1` (pass `-Month` to preview another month without touching the wallpaper), and by opening `edit-calendar-events.ps1` to exercise the dialog.
+There is no test framework. Verify by running the scripts directly, e.g. `powershell.exe -ExecutionPolicy Bypass -File render-calendar-wallpaper.ps1` (pass `-Month` to preview another month without touching the wallpaper), and by opening `edit-calendar-settings.ps1` to exercise the dialog.

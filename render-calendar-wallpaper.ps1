@@ -12,7 +12,7 @@
     Intended to be run:
       - once at logon (see register-scheduled-tasks.ps1)
       - once daily at 00:05 (see register-scheduled-tasks.ps1)
-      - automatically after edit-calendar-events.ps1 saves a change
+      - automatically after edit-calendar-settings.ps1 saves a change
 
 .PARAMETER Month
     The month to render, as a DateTime. Defaults to today. Only the Year/Month
@@ -20,7 +20,7 @@
 
 .NOTES
     No third-party installer required - uses only built-in .NET Framework classes.
-    Must be placed in the same folder as edit-calendar-events.ps1.
+    Must be placed in the same folder as edit-calendar-settings.ps1.
 #>
 
 param(
@@ -31,11 +31,12 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # ------------------------------------------------------------------
-# Shared configuration - must match edit-calendar-events.ps1
+# Shared configuration - must match edit-calendar-settings.ps1
 # Data is stored in a "data" subfolder next to this script, not the user profile.
 # ------------------------------------------------------------------
-$DataFolder = Join-Path $PSScriptRoot "data"
-$ImagePath  = Join-Path $DataFolder "calendar_wallpaper.jpg"
+$DataFolder   = Join-Path $PSScriptRoot "data"
+$ImagePath    = Join-Path $DataFolder "calendar_wallpaper.jpg"
+$SettingsPath = Join-Path $DataFolder "settings.json"
 
 if (-not (Test-Path $DataFolder)) {
     New-Item -ItemType Directory -Path $DataFolder -Force | Out-Null
@@ -101,6 +102,69 @@ function Convert-HexToColor([string]$hex) {
 }
 
 # ------------------------------------------------------------------
+# Wallpaper layout settings - scale and position of the calendar on the
+# full-screen wallpaper. Stored in data/settings.json.
+# NOTE: these settings helpers are DUPLICATED in edit-calendar-settings.ps1;
+# keep both copies (schema, defaults, clamping) in sync, exactly like the
+# event helpers above.
+# ------------------------------------------------------------------
+function Get-DefaultSettings {
+    return [PSCustomObject]@{
+        scalePercent = 100      # 20-100; 100 = fill the screen (original behavior)
+        hAnchor      = 'center' # left | center | right
+        vAnchor      = 'middle' # top | middle | bottom
+        offsetX      = 0        # pixels, added after anchoring
+        offsetY      = 0        # pixels, added after anchoring
+    }
+}
+
+# Coerce a raw parsed-JSON object into a valid settings object, clamping the
+# scale to 20-100 and falling back to defaults for any missing/invalid field.
+function Normalize-Settings($raw) {
+    $d = Get-DefaultSettings
+    if ($null -eq $raw) { return $d }
+
+    $scale = $d.scalePercent
+    $n = 0
+    if (($raw.PSObject.Properties.Name -contains 'scalePercent') -and `
+        [int]::TryParse([string]$raw.scalePercent, [ref]$n)) { $scale = $n }
+    if ($scale -lt 20)  { $scale = 20 }
+    if ($scale -gt 100) { $scale = 100 }
+
+    $h = [string]$raw.hAnchor
+    if (@('left','center','right') -notcontains $h) { $h = $d.hAnchor }
+    $v = [string]$raw.vAnchor
+    if (@('top','middle','bottom') -notcontains $v) { $v = $d.vAnchor }
+
+    $ox = $d.offsetX
+    if (($raw.PSObject.Properties.Name -contains 'offsetX') -and `
+        [int]::TryParse([string]$raw.offsetX, [ref]$n)) { $ox = $n }
+    $oy = $d.offsetY
+    if (($raw.PSObject.Properties.Name -contains 'offsetY') -and `
+        [int]::TryParse([string]$raw.offsetY, [ref]$n)) { $oy = $n }
+
+    return [PSCustomObject]@{
+        scalePercent = $scale
+        hAnchor      = $h
+        vAnchor      = $v
+        offsetX      = $ox
+        offsetY      = $oy
+    }
+}
+
+function Load-Settings {
+    if (-not (Test-Path $SettingsPath)) { return Get-DefaultSettings }
+    try {
+        $json = Get-Content -Path $SettingsPath -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return Get-DefaultSettings }
+        return Normalize-Settings ($json | ConvertFrom-Json)
+    } catch {
+        Write-Warning "Failed to read $SettingsPath, using default layout. Error: $_"
+        return Get-DefaultSettings
+    }
+}
+
+# ------------------------------------------------------------------
 # Draw the calendar grid
 # ------------------------------------------------------------------
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -131,16 +195,48 @@ $penGrid = New-Object System.Drawing.Pen($gridColor, 1)
 $todayHighlightColor = [System.Drawing.Color]::FromArgb(80,255,69,0)
 $brushTodayHighlight = New-Object System.Drawing.SolidBrush($todayHighlightColor)
 
+# The calendar is laid out against a "native" canvas the size of the full
+# screen (this reproduces the original full-screen layout). The world transform
+# applied below then scales/positions the whole thing per the saved settings, so
+# none of the layout math or per-cell drawing needs to know about scale/offset.
+$canvasW = $width
+$canvasH = $height
+
 $marginX = 120
 $marginTop = 100
 $headerHeight = 90
 $weekdayHeaderHeight = 50
 $gridTop = $marginTop + $headerHeight + $weekdayHeaderHeight
-$gridBottom = $height - 80
+$gridBottom = $canvasH - 80
 $cols = 7
 $rows = 6
-$cellW = ($width - 2 * $marginX) / $cols
+$cellW = ($canvasW - 2 * $marginX) / $cols
 $cellH = ($gridBottom - $gridTop) / $rows
+
+# --- Apply the saved size/position. Everything drawn after this point uses
+#     native canvas coordinates; TranslateTransform + ScaleTransform map them
+#     onto the wallpaper. Defaults (100% / center / middle / 0,0) yield the
+#     identity transform, i.e. the original full-screen output. ---
+$settings = Load-Settings
+$scale = $settings.scalePercent / 100.0
+$scaledW = $canvasW * $scale
+$scaledH = $canvasH * $scale
+
+switch ($settings.hAnchor) {
+    'left'  { $posX = 0 }
+    'right' { $posX = $width - $scaledW }
+    default { $posX = ($width - $scaledW) / 2 }   # center
+}
+switch ($settings.vAnchor) {
+    'top'    { $posY = 0 }
+    'bottom' { $posY = $height - $scaledH }
+    default  { $posY = ($height - $scaledH) / 2 }  # middle
+}
+$posX += $settings.offsetX
+$posY += $settings.offsetY
+
+$graphics.TranslateTransform([single]$posX, [single]$posY)
+$graphics.ScaleTransform([single]$scale, [single]$scale)
 
 # Use {0:%M} not {0:M}: a lone "M" is .NET's MonthDay pattern (e.g. "8月1日"),
 # whereas "%M" is the numeric month.
