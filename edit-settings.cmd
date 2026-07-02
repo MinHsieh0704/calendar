@@ -1,19 +1,27 @@
 @echo off
 rem ------------------------------------------------------------------
-rem 雙擊此檔即可開啟「行事曆設定」對話框，不必手動輸入 PowerShell 指令。
+rem Double-click to open the calendar settings dialog.
+rem No PowerShell command to type, and the system-wide execution
+rem policy is left unchanged.
 rem
-rem -ExecutionPolicy Bypass：僅針對這一次執行放行，不會變更系統原則。
-rem -NoProfile：略過使用者 PowerShell 設定檔，啟動更快也避免干擾。
-rem %~dp0：解析此 .cmd 檔所在的資料夾，因此無論從哪裡執行都能找到腳本。
+rem   -ExecutionPolicy Bypass : allow THIS run only (no system change)
+rem   -NoProfile              : skip the user's PowerShell profile
+rem   %~dp0                   : this .cmd file's own folder, so it works
+rem                             regardless of the current directory
+rem
+rem Keep this file ASCII-only: cmd.exe reads .cmd files in the console's
+rem legacy code page, so non-ASCII (e.g. Chinese) bytes get mis-parsed
+rem as commands on Big5/GBK systems. Chinese belongs in the .ps1 UI, not
+rem here.
 rem ------------------------------------------------------------------
-chcp 65001 >nul
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0edit-calendar-settings.ps1"
 
-rem 成功時 PowerShell 回傳 0，本視窗直接關閉；失敗時保留視窗以便查看錯誤。
+rem On success PowerShell returns 0 and this window closes; on failure
+rem keep the window open so the error stays readable.
 if errorlevel 1 (
     echo.
-    echo 啟動失敗，錯誤代碼: %errorlevel%
-    echo 請將上方訊息截圖回報。
+    echo Launch failed. Error level: %errorlevel%
+    echo Please screenshot the message above and report it.
     pause
 )
