@@ -1,0 +1,230 @@
+﻿<#
+.SYNOPSIS
+    Render a monthly calendar (including saved events, each with its own color)
+    and set it as the desktop wallpaper.
+
+.DESCRIPTION
+    Reads event data from a per-month JSON file (events-yyyy-MM.json, stored under
+    the .\data subfolder next to this script) and draws a calendar grid image.
+    If the rendered month matches the current real-world month, the image is
+    also applied as the desktop wallpaper.
+
+    Intended to be run:
+      - once at logon (see register-scheduled-tasks.ps1)
+      - once daily at 00:05 (see register-scheduled-tasks.ps1)
+      - automatically after edit-calendar-events.ps1 saves a change
+
+.PARAMETER Month
+    The month to render, as a DateTime. Defaults to today. Only the Year/Month
+    portion is used.
+
+.NOTES
+    No third-party installer required - uses only built-in .NET Framework classes.
+    Must be placed in the same folder as edit-calendar-events.ps1.
+#>
+
+param(
+    [DateTime]$Month = (Get-Date)
+)
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+# ------------------------------------------------------------------
+# Shared configuration - must match edit-calendar-events.ps1
+# Data is stored in a "data" subfolder next to this script, not the user profile.
+# ------------------------------------------------------------------
+$DataFolder = Join-Path $PSScriptRoot "data"
+$ImagePath  = Join-Path $DataFolder "calendar_wallpaper.jpg"
+
+if (-not (Test-Path $DataFolder)) {
+    New-Item -ItemType Directory -Path $DataFolder -Force | Out-Null
+}
+
+function Get-MonthFilePath([DateTime]$date) {
+    $fileName = "events-{0:yyyy-MM}.json" -f $date
+    return (Join-Path $DataFolder $fileName)
+}
+
+# Normalize a raw event entry (either a legacy plain string, or a {text,color} object)
+# into a consistent PSCustomObject with text and color (hex string) properties.
+function Normalize-EventItem($item) {
+    if ($item -is [string]) {
+        return [PSCustomObject]@{ text = $item; color = "#00BFFF" }
+    }
+    if ($item.PSObject.Properties.Name -contains 'text') {
+        $color = "#00BFFF"
+        if ($item.PSObject.Properties.Name -contains 'color' -and $item.color) {
+            $color = $item.color
+        }
+        return [PSCustomObject]@{ text = [string]$item.text; color = $color }
+    }
+    return [PSCustomObject]@{ text = [string]$item; color = "#00BFFF" }
+}
+
+function Load-MonthEvents([DateTime]$date) {
+    $path = Get-MonthFilePath $date
+    if (-not (Test-Path $path)) { return @{} }
+    try {
+        $json = Get-Content -Path $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return @{} }
+        $obj = $json | ConvertFrom-Json
+        $result = @{}
+        foreach ($prop in $obj.PSObject.Properties) {
+            $normalized = @()
+            foreach ($rawItem in @($prop.Value)) {
+                $normalized += (Normalize-EventItem $rawItem)
+            }
+            $result[$prop.Name] = $normalized
+        }
+        return $result
+    } catch {
+        Write-Warning "Failed to read $path, treating month as empty. Error: $_"
+        return @{}
+    }
+}
+
+# Convert a "#RRGGBB" hex string into a System.Drawing.Color. Falls back to
+# DeepSkyBlue if the string is missing or malformed.
+function Convert-HexToColor([string]$hex) {
+    if ([string]::IsNullOrWhiteSpace($hex)) { return [System.Drawing.Color]::DeepSkyBlue }
+    $clean = $hex.TrimStart('#')
+    if ($clean.Length -ne 6) { return [System.Drawing.Color]::DeepSkyBlue }
+    try {
+        $r = [Convert]::ToInt32($clean.Substring(0,2), 16)
+        $g = [Convert]::ToInt32($clean.Substring(2,2), 16)
+        $b = [Convert]::ToInt32($clean.Substring(4,2), 16)
+        return [System.Drawing.Color]::FromArgb($r, $g, $b)
+    } catch {
+        return [System.Drawing.Color]::DeepSkyBlue
+    }
+}
+
+# ------------------------------------------------------------------
+# Draw the calendar grid
+# ------------------------------------------------------------------
+$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$width  = $bounds.Width
+$height = $bounds.Height
+
+$bitmap = New-Object System.Drawing.Bitmap $width, $height
+$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+$graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+$graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+$graphics.Clear([System.Drawing.Color]::FromArgb(24,24,24))
+
+$events = Load-MonthEvents $Month
+
+$fontTitle    = New-Object System.Drawing.Font("Microsoft JhengHei", 54, [System.Drawing.FontStyle]::Bold)
+$fontHeader   = New-Object System.Drawing.Font("Microsoft JhengHei", 22, [System.Drawing.FontStyle]::Bold)
+$fontDay      = New-Object System.Drawing.Font("Microsoft JhengHei", 24)
+$fontDayToday = New-Object System.Drawing.Font("Microsoft JhengHei", 24, [System.Drawing.FontStyle]::Bold)
+$fontEvent    = New-Object System.Drawing.Font("Microsoft JhengHei", 12)
+
+$brushWhite = [System.Drawing.Brushes]::White
+$brushGray  = [System.Drawing.Brushes]::Silver
+$brushToday = [System.Drawing.Brushes]::OrangeRed
+
+$gridColor = [System.Drawing.Color]::FromArgb(60,60,60)
+$penGrid = New-Object System.Drawing.Pen($gridColor, 1)
+
+$todayHighlightColor = [System.Drawing.Color]::FromArgb(80,255,69,0)
+$brushTodayHighlight = New-Object System.Drawing.SolidBrush($todayHighlightColor)
+
+$marginX = 120
+$marginTop = 100
+$headerHeight = 90
+$weekdayHeaderHeight = 50
+$gridTop = $marginTop + $headerHeight + $weekdayHeaderHeight
+$gridBottom = $height - 80
+$cols = 7
+$rows = 6
+$cellW = ($width - 2 * $marginX) / $cols
+$cellH = ($gridBottom - $gridTop) / $rows
+
+$titleText = "{0:yyyy} 年 {0:M} 月" -f $Month
+$graphics.DrawString($titleText, $fontTitle, $brushWhite, $marginX, $marginTop)
+
+$weekdays = @("日","一","二","三","四","五","六")
+for ($c = 0; $c -lt 7; $c++) {
+    $x = $marginX + $c * $cellW
+    $y = $marginTop + $headerHeight
+    $graphics.DrawString($weekdays[$c], $fontHeader, $brushGray, $x + 10, $y)
+}
+
+$firstDay = Get-Date -Year $Month.Year -Month $Month.Month -Day 1
+$daysInMonth = [DateTime]::DaysInMonth($firstDay.Year, $firstDay.Month)
+$startCol = [int]$firstDay.DayOfWeek
+$today = Get-Date
+
+for ($day = 1; $day -le $daysInMonth; $day++) {
+    $index = $startCol + $day - 1
+    $col = $index % 7
+    $row = [int]($index / 7)
+
+    $x = $marginX + $col * $cellW
+    $y = $gridTop + $row * $cellH
+
+    $graphics.DrawRectangle($penGrid, $x, $y, $cellW, $cellH)
+
+    $isToday = ($today.Year -eq $firstDay.Year -and $today.Month -eq $firstDay.Month -and $today.Day -eq $day)
+    $useFont = if ($isToday) { $fontDayToday } else { $fontDay }
+    $useBrush = if ($isToday) { $brushToday } else { $brushWhite }
+
+    if ($isToday) {
+        $graphics.FillRectangle($brushTodayHighlight, $x, $y, $cellW, 40)
+    }
+
+    $graphics.DrawString("$day", $useFont, $useBrush, $x + 8, $y + 4)
+
+    $dateKey = "{0:yyyy-MM-dd}" -f (Get-Date -Year $firstDay.Year -Month $firstDay.Month -Day $day)
+    if ($events.ContainsKey($dateKey) -and $events[$dateKey].Count -gt 0) {
+        $dayEvents = $events[$dateKey]
+        $maxLines = [Math]::Min(3, $dayEvents.Count)
+        for ($i = 0; $i -lt $maxLines; $i++) {
+            $eventItem = $dayEvents[$i]
+            $text = [string]$eventItem.text
+            if ($text.Length -gt 12) { $text = $text.Substring(0,12) + "…" }
+            $eventColor = Convert-HexToColor $eventItem.color
+            $eventBrush = New-Object System.Drawing.SolidBrush($eventColor)
+            $ey = $y + 44 + ($i * 20)
+            $graphics.DrawString("• $text", $fontEvent, $eventBrush, $x + 8, $ey)
+            $eventBrush.Dispose()
+        }
+        if ($dayEvents.Count -gt $maxLines) {
+            $ey = $y + 44 + ($maxLines * 20)
+            $graphics.DrawString("+$($dayEvents.Count - $maxLines) 項", $fontEvent, $brushGray, $x + 8, $ey)
+        }
+    }
+}
+
+$bitmap.Save($ImagePath, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+$graphics.Dispose()
+$bitmap.Dispose()
+
+# ------------------------------------------------------------------
+# Only apply as wallpaper if the rendered month is the current real month.
+# Otherwise the image is still saved to disk (useful for previewing other months).
+# ------------------------------------------------------------------
+$isCurrentMonth = ($Month.Year -eq (Get-Date).Year -and $Month.Month -eq (Get-Date).Month)
+
+if ($isCurrentMonth) {
+    $wallpaperHelperSource = @"
+using System;
+using System.Runtime.InteropServices;
+public class Wallpaper {
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
+}
+"@
+    Add-Type -TypeDefinition $wallpaperHelperSource -Language CSharp
+
+    $SPI_SETDESKWALLPAPER = 0x0014
+    $SPIF_UPDATEINIFILE = 0x01
+    $SPIF_SENDCHANGE = 0x02
+
+    [Wallpaper]::SystemParametersInfo($SPI_SETDESKWALLPAPER, 0, $ImagePath, ($SPIF_UPDATEINIFILE -bor $SPIF_SENDCHANGE)) | Out-Null
+    Write-Host "桌布已更新: $ImagePath"
+} else {
+    Write-Host "已產生 $($Month.ToString('yyyy-MM')) 月曆圖片(非本月,未套用為桌布): $ImagePath"
+}

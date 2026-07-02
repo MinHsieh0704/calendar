@@ -1,0 +1,15 @@
+# Generated wallpaper image — re-created on every render
+data
+
+# Personal calendar data: uncomment if you'd rather not commit your events
+# data/events-*.json
+
+# Claude Code local/personal files
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
+
+# Windows / editor cruft
+Thumbs.db
+Desktop.ini
+*~
