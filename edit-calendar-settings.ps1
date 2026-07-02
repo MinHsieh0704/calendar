@@ -33,6 +33,10 @@ Add-Type -AssemblyName System.Drawing
 $DataFolder   = Join-Path $PSScriptRoot "data"
 $RenderScript = Join-Path $PSScriptRoot "render-calendar-wallpaper.ps1"
 $SettingsPath = Join-Path $DataFolder "settings.json"
+# Base photo the calendar is composited over when backgroundColor is 'transparent'.
+# A plain data file (not part of settings.json); written here by the background-image
+# picker and by the render script's auto-capture. Must match render-calendar-wallpaper.ps1.
+$BaseWallpaperPath = Join-Path $DataFolder "base_wallpaper.img"
 
 if (-not (Test-Path $DataFolder)) {
     New-Item -ItemType Directory -Path $DataFolder -Force | Out-Null
@@ -119,6 +123,12 @@ function Convert-HexToColor([string]$hex) {
     }
 }
 
+# True only for a well-formed "#RRGGBB" hex color string.
+function Test-HexColor([string]$hex) {
+    if ([string]::IsNullOrWhiteSpace($hex)) { return $false }
+    return ($hex -match '^#[0-9A-Fa-f]{6}$')
+}
+
 # ------------------------------------------------------------------
 # Wallpaper layout settings - scale and position of the calendar on the
 # full-screen wallpaper. Stored in data/settings.json.
@@ -128,11 +138,14 @@ function Convert-HexToColor([string]$hex) {
 # ------------------------------------------------------------------
 function Get-DefaultSettings {
     return [PSCustomObject]@{
-        scalePercent = 100      # 20-100; 100 = fill the screen (original behavior)
-        hAnchor      = 'center' # left | center | right
-        vAnchor      = 'middle' # top | middle | bottom
-        offsetX      = 0        # pixels, added after anchoring
-        offsetY      = 0        # pixels, added after anchoring
+        scalePercent    = 100      # 20-100; 100 = fill the screen (original behavior)
+        hAnchor         = 'center' # left | center | right
+        vAnchor         = 'middle' # top | middle | bottom
+        offsetX         = 0        # pixels, added after anchoring
+        offsetY         = 0        # pixels, added after anchoring
+        backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
+        textColor       = '#FFFFFF'     # month/year title + day numbers
+        focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
     }
 }
 
@@ -161,12 +174,30 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'offsetY') -and `
         [int]::TryParse([string]$raw.offsetY, [ref]$n)) { $oy = $n }
 
+    # Background is either the literal 'transparent' or a #RRGGBB solid color.
+    $bg = $d.backgroundColor
+    if ($raw.PSObject.Properties.Name -contains 'backgroundColor') {
+        $bgVal = [string]$raw.backgroundColor
+        if ($bgVal -eq 'transparent' -or (Test-HexColor $bgVal)) { $bg = $bgVal }
+    }
+    $tc = $d.textColor
+    if (($raw.PSObject.Properties.Name -contains 'textColor') -and (Test-HexColor ([string]$raw.textColor))) {
+        $tc = [string]$raw.textColor
+    }
+    $fc = $d.focusColor
+    if (($raw.PSObject.Properties.Name -contains 'focusColor') -and (Test-HexColor ([string]$raw.focusColor))) {
+        $fc = [string]$raw.focusColor
+    }
+
     return [PSCustomObject]@{
-        scalePercent = $scale
-        hAnchor      = $h
-        vAnchor      = $v
-        offsetX      = $ox
-        offsetY      = $oy
+        scalePercent    = $scale
+        hAnchor         = $h
+        vAnchor         = $v
+        offsetX         = $ox
+        offsetY         = $oy
+        backgroundColor = $bg
+        textColor       = $tc
+        focusColor      = $fc
     }
 }
 
@@ -323,7 +354,8 @@ function Refresh-EventsList {
     }
 }
 
-# Modal dialog to edit wallpaper size/position. Returns $true if the user saved.
+# Modal dialog to edit the calendar's wallpaper size/position AND colors
+# (background, text, today-focus) plus the background photo. Returns $true if saved.
 function Show-WallpaperSettingsDialog {
     $current = Load-Settings
 
@@ -332,9 +364,54 @@ function Show-WallpaperSettingsDialog {
     $vCodes = @('top','middle','bottom')
     $vNames = @('靠上','置中','靠下')
 
+    # Working color state (mutated by the color-picker closures below). backgroundColor
+    # is split into a transparency checkbox plus a solid-color value; keep a usable hex
+    # for the color picker even while 'transparent' is selected.
+    $st = @{
+        bg       = if ($current.backgroundColor -eq 'transparent') { '#181818' } else { $current.backgroundColor }
+        text     = $current.textColor
+        focus    = $current.focusColor
+        newImage = $null   # $null = leave base photo as-is; '__CLEAR__' = remove it; else a source path to copy in
+    }
+
+    # Build a "label + swatch + 選色 button" row wired to a ColorDialog. Returns the
+    # swatch/button so callers can enable/disable the row. GetNewClosure() captures
+    # $swatch/$stateRef/$key so each row edits its own state entry.
+    function Add-ColorRow($parent, $labelText, $y, $stateRef, $key) {
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Text = $labelText
+        $lbl.Location = New-Object System.Drawing.Point(15, ($y + 3))
+        $lbl.Size = New-Object System.Drawing.Size(150, 24)
+        $parent.Controls.Add($lbl)
+
+        $swatch = New-Object System.Windows.Forms.Panel
+        $swatch.Location = New-Object System.Drawing.Point(175, $y)
+        $swatch.Size = New-Object System.Drawing.Size(28, 24)
+        $swatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+        $swatch.BackColor = Convert-HexToColor $stateRef[$key]
+        $parent.Controls.Add($swatch)
+
+        $btn = New-Object System.Windows.Forms.Button
+        $btn.Text = "選色"
+        $btn.Location = New-Object System.Drawing.Point(210, ($y - 2))
+        $btn.Size = New-Object System.Drawing.Size(60, 28)
+        $btn.Add_Click({
+            $cd = New-Object System.Windows.Forms.ColorDialog
+            $cd.Color = $swatch.BackColor
+            $cd.FullOpen = $true
+            if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $stateRef[$key] = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+                $swatch.BackColor = $cd.Color
+            }
+        }.GetNewClosure())
+        $parent.Controls.Add($btn)
+
+        return [PSCustomObject]@{ Swatch = $swatch; Button = $btn }
+    }
+
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "桌布尺寸與位置"
-    $dlg.Size = New-Object System.Drawing.Size(320, 330)
+    $dlg.Text = "桌布設定 (尺寸/位置/顏色)"
+    $dlg.Size = New-Object System.Drawing.Size(380, 610)
     $dlg.StartPosition = 'CenterScreen'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -422,20 +499,102 @@ function Show-WallpaperSettingsDialog {
     $hint = New-Object System.Windows.Forms.Label
     $hint.Text = "縮放 100% 為填滿螢幕;偏移量會在對齊之後再加上。"
     $hint.Location = New-Object System.Drawing.Point(15, 188)
-    $hint.Size = New-Object System.Drawing.Size(280, 40)
+    $hint.Size = New-Object System.Drawing.Size(345, 40)
     $hint.ForeColor = [System.Drawing.Color]::Gray
     $dlg.Controls.Add($hint)
 
+    # --- Colors ---
+    $lblColors = New-Object System.Windows.Forms.Label
+    $lblColors.Text = "顏色設定"
+    $lblColors.Location = New-Object System.Drawing.Point(15, 232)
+    $lblColors.Size = New-Object System.Drawing.Size(345, 22)
+    $lblColors.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($lblColors)
+
+    $chkTransparent = New-Object System.Windows.Forms.CheckBox
+    $chkTransparent.Text = "背景透明 (顯示下方背景圖片)"
+    $chkTransparent.Location = New-Object System.Drawing.Point(15, 258)
+    $chkTransparent.Size = New-Object System.Drawing.Size(345, 24)
+    $chkTransparent.Checked = ($current.backgroundColor -eq 'transparent')
+    $dlg.Controls.Add($chkTransparent)
+
+    $bgRow = Add-ColorRow $dlg "背景顏色 (純色)" 290 $st 'bg'
+
+    # The solid background color only applies when transparency is off.
+    $chkTransparent.Add_CheckedChanged({
+        $bgRow.Button.Enabled = -not $chkTransparent.Checked
+    }.GetNewClosure())
+    $bgRow.Button.Enabled = -not $chkTransparent.Checked
+
+    $lblImg = New-Object System.Windows.Forms.Label
+    $lblImg.Text = "背景圖片"
+    $lblImg.Location = New-Object System.Drawing.Point(15, 327)
+    $lblImg.Size = New-Object System.Drawing.Size(95, 24)
+    $dlg.Controls.Add($lblImg)
+
+    $lblImgStatus = New-Object System.Windows.Forms.Label
+    $lblImgStatus.Location = New-Object System.Drawing.Point(112, 327)
+    $lblImgStatus.Size = New-Object System.Drawing.Size(75, 24)
+    if (Test-Path -LiteralPath $BaseWallpaperPath) {
+        $lblImgStatus.Text = "已設定"; $lblImgStatus.ForeColor = [System.Drawing.Color]::Black
+    } else {
+        $lblImgStatus.Text = "未設定"; $lblImgStatus.ForeColor = [System.Drawing.Color]::Gray
+    }
+    $dlg.Controls.Add($lblImgStatus)
+
+    $btnPickImg = New-Object System.Windows.Forms.Button
+    $btnPickImg.Text = "選擇…"
+    $btnPickImg.Location = New-Object System.Drawing.Point(192, 324)
+    $btnPickImg.Size = New-Object System.Drawing.Size(75, 28)
+    $btnPickImg.Add_Click({
+        $ofd = New-Object System.Windows.Forms.OpenFileDialog
+        $ofd.Filter = "圖片檔 (*.jpg;*.jpeg;*.png;*.bmp)|*.jpg;*.jpeg;*.png;*.bmp|所有檔案 (*.*)|*.*"
+        if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $st.newImage = $ofd.FileName
+            $lblImgStatus.Text = "已選新圖"
+            $lblImgStatus.ForeColor = [System.Drawing.Color]::Black
+        }
+    }.GetNewClosure())
+    $dlg.Controls.Add($btnPickImg)
+
+    $btnClearImg = New-Object System.Windows.Forms.Button
+    $btnClearImg.Text = "清除"
+    $btnClearImg.Location = New-Object System.Drawing.Point(272, 324)
+    $btnClearImg.Size = New-Object System.Drawing.Size(75, 28)
+    $btnClearImg.Add_Click({
+        $st.newImage = '__CLEAR__'
+        $lblImgStatus.Text = "未設定"
+        $lblImgStatus.ForeColor = [System.Drawing.Color]::Gray
+    }.GetNewClosure())
+    $dlg.Controls.Add($btnClearImg)
+
+    $imgHint = New-Object System.Windows.Forms.Label
+    $imgHint.Text = "透明背景時,月曆會疊在此圖片上;未設定則使用深色底。"
+    $imgHint.Location = New-Object System.Drawing.Point(15, 356)
+    $imgHint.Size = New-Object System.Drawing.Size(350, 34)
+    $imgHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($imgHint)
+
+    $textRow  = Add-ColorRow $dlg "日期/月份文字" 396 $st 'text'
+    $focusRow = Add-ColorRow $dlg "當日焦點顏色" 430 $st 'focus'
+
+    $focusHint = New-Object System.Windows.Forms.Label
+    $focusHint.Text = "當日焦點色用於當天日期文字,並以半透明作為當天底色。"
+    $focusHint.Location = New-Object System.Drawing.Point(15, 464)
+    $focusHint.Size = New-Object System.Drawing.Size(350, 34)
+    $focusHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($focusHint)
+
     $okButton = New-Object System.Windows.Forms.Button
     $okButton.Text = "確定"
-    $okButton.Location = New-Object System.Drawing.Point(60, 240)
+    $okButton.Location = New-Object System.Drawing.Point(95, 524)
     $okButton.Size = New-Object System.Drawing.Size(90, 32)
     $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($okButton)
 
     $cancelButton = New-Object System.Windows.Forms.Button
     $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(170, 240)
+    $cancelButton.Location = New-Object System.Drawing.Point(205, 524)
     $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
     $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($cancelButton)
@@ -446,14 +605,31 @@ function Show-WallpaperSettingsDialog {
     $result = $dlg.ShowDialog()
     $saved = $false
     if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+        $bgFinal = if ($chkTransparent.Checked) { 'transparent' } else { $st.bg }
         $newSettings = [PSCustomObject]@{
-            scalePercent = [int]$numScale.Value
-            hAnchor      = $hCodes[$cmbH.SelectedIndex]
-            vAnchor      = $vCodes[$cmbV.SelectedIndex]
-            offsetX      = [int]$numOX.Value
-            offsetY      = [int]$numOY.Value
+            scalePercent    = [int]$numScale.Value
+            hAnchor         = $hCodes[$cmbH.SelectedIndex]
+            vAnchor         = $vCodes[$cmbV.SelectedIndex]
+            offsetX         = [int]$numOX.Value
+            offsetY         = [int]$numOY.Value
+            backgroundColor = $bgFinal
+            textColor       = $st.text
+            focusColor      = $st.focus
         }
         Save-Settings $newSettings
+
+        # Apply the background-image change. base_wallpaper.img is a data file kept
+        # out of settings.json, so it's copied/removed here rather than serialized.
+        try {
+            if ($st.newImage -eq '__CLEAR__') {
+                if (Test-Path -LiteralPath $BaseWallpaperPath) { Remove-Item -LiteralPath $BaseWallpaperPath -Force }
+            } elseif ($st.newImage) {
+                Copy-Item -LiteralPath $st.newImage -Destination $BaseWallpaperPath -Force
+            }
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("套用背景圖片失敗: $_", "錯誤") | Out-Null
+        }
+
         $saved = $true
     }
     $dlg.Dispose()

@@ -37,6 +37,10 @@ Add-Type -AssemblyName System.Drawing
 $DataFolder   = Join-Path $PSScriptRoot "data"
 $ImagePath    = Join-Path $DataFolder "calendar_wallpaper.jpg"
 $SettingsPath = Join-Path $DataFolder "settings.json"
+# Base photo the calendar is composited over when backgroundColor is 'transparent'.
+# It is a plain data file (never part of settings.json), written by the render
+# auto-capture below and by the edit dialog's background-image picker.
+$BaseWallpaperPath = Join-Path $DataFolder "base_wallpaper.img"
 
 if (-not (Test-Path $DataFolder)) {
     New-Item -ItemType Directory -Path $DataFolder -Force | Out-Null
@@ -101,6 +105,12 @@ function Convert-HexToColor([string]$hex) {
     }
 }
 
+# True only for a well-formed "#RRGGBB" hex color string.
+function Test-HexColor([string]$hex) {
+    if ([string]::IsNullOrWhiteSpace($hex)) { return $false }
+    return ($hex -match '^#[0-9A-Fa-f]{6}$')
+}
+
 # ------------------------------------------------------------------
 # Wallpaper layout settings - scale and position of the calendar on the
 # full-screen wallpaper. Stored in data/settings.json.
@@ -110,11 +120,14 @@ function Convert-HexToColor([string]$hex) {
 # ------------------------------------------------------------------
 function Get-DefaultSettings {
     return [PSCustomObject]@{
-        scalePercent = 100      # 20-100; 100 = fill the screen (original behavior)
-        hAnchor      = 'center' # left | center | right
-        vAnchor      = 'middle' # top | middle | bottom
-        offsetX      = 0        # pixels, added after anchoring
-        offsetY      = 0        # pixels, added after anchoring
+        scalePercent    = 100      # 20-100; 100 = fill the screen (original behavior)
+        hAnchor         = 'center' # left | center | right
+        vAnchor         = 'middle' # top | middle | bottom
+        offsetX         = 0        # pixels, added after anchoring
+        offsetY         = 0        # pixels, added after anchoring
+        backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
+        textColor       = '#FFFFFF'     # month/year title + day numbers
+        focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
     }
 }
 
@@ -143,12 +156,30 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'offsetY') -and `
         [int]::TryParse([string]$raw.offsetY, [ref]$n)) { $oy = $n }
 
+    # Background is either the literal 'transparent' or a #RRGGBB solid color.
+    $bg = $d.backgroundColor
+    if ($raw.PSObject.Properties.Name -contains 'backgroundColor') {
+        $bgVal = [string]$raw.backgroundColor
+        if ($bgVal -eq 'transparent' -or (Test-HexColor $bgVal)) { $bg = $bgVal }
+    }
+    $tc = $d.textColor
+    if (($raw.PSObject.Properties.Name -contains 'textColor') -and (Test-HexColor ([string]$raw.textColor))) {
+        $tc = [string]$raw.textColor
+    }
+    $fc = $d.focusColor
+    if (($raw.PSObject.Properties.Name -contains 'focusColor') -and (Test-HexColor ([string]$raw.focusColor))) {
+        $fc = [string]$raw.focusColor
+    }
+
     return [PSCustomObject]@{
-        scalePercent = $scale
-        hAnchor      = $h
-        vAnchor      = $v
-        offsetX      = $ox
-        offsetY      = $oy
+        scalePercent    = $scale
+        hAnchor         = $h
+        vAnchor         = $v
+        offsetX         = $ox
+        offsetY         = $oy
+        backgroundColor = $bg
+        textColor       = $tc
+        focusColor      = $fc
     }
 }
 
@@ -164,6 +195,23 @@ function Load-Settings {
     }
 }
 
+# When backgroundColor is 'transparent', the calendar is composited over a base
+# photo (data/base_wallpaper.img). Auto-capture keeps that base in sync with the
+# real desktop wallpaper: if the *current* wallpaper is a real image and not our
+# own render, copy it aside. This writes only a data file, never settings.
+function Update-BaseWallpaper {
+    try {
+        $wp = (Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name WallPaper -ErrorAction Stop).WallPaper
+        if ([string]::IsNullOrWhiteSpace($wp) -or -not (Test-Path -LiteralPath $wp)) { return }
+        $wpFull = (Resolve-Path -LiteralPath $wp).Path
+        $ours = if (Test-Path -LiteralPath $ImagePath) { (Resolve-Path -LiteralPath $ImagePath).Path } else { $ImagePath }
+        if ($wpFull -ieq $ours) { return }  # never capture our own calendar render
+        Copy-Item -LiteralPath $wpFull -Destination $BaseWallpaperPath -Force
+    } catch {
+        Write-Warning "擷取目前桌布作為背景失敗: $_"
+    }
+}
+
 # ------------------------------------------------------------------
 # Draw the calendar grid
 # ------------------------------------------------------------------
@@ -175,9 +223,40 @@ $bitmap = New-Object System.Drawing.Bitmap $width, $height
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
 $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
 $graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
-$graphics.Clear([System.Drawing.Color]::FromArgb(24,24,24))
 
 $events = Load-MonthEvents $Month
+$settings = Load-Settings
+
+# --- Background: a solid color, or (when 'transparent') the saved background
+#     photo with the calendar composited on top. Drawn here in screen
+#     coordinates, before the world transform below, so it always fills the whole
+#     wallpaper regardless of the calendar's scale/position. ---
+if ($settings.backgroundColor -eq 'transparent') {
+    Update-BaseWallpaper
+    $drewBase = $false
+    if (Test-Path -LiteralPath $BaseWallpaperPath) {
+        try {
+            # Load via a memory stream so the file isn't left locked (the edit
+            # dialog may overwrite base_wallpaper.img while a render is running).
+            $baseBytes  = [System.IO.File]::ReadAllBytes($BaseWallpaperPath)
+            $baseStream = New-Object System.IO.MemoryStream(,$baseBytes)
+            $baseImg    = [System.Drawing.Image]::FromStream($baseStream)
+            $graphics.DrawImage($baseImg, 0, 0, $width, $height)
+            $baseImg.Dispose()
+            $baseStream.Dispose()
+            $drewBase = $true
+        } catch {
+            Write-Warning "載入背景圖片失敗,改用深色底: $_"
+        }
+    }
+    if (-not $drewBase) {
+        # No background photo yet (e.g. the current wallpaper is our own render):
+        # fall back to the original dark fill so the output never looks broken.
+        $graphics.Clear([System.Drawing.Color]::FromArgb(24,24,24))
+    }
+} else {
+    $graphics.Clear((Convert-HexToColor $settings.backgroundColor))
+}
 
 $fontTitle    = New-Object System.Drawing.Font("Microsoft JhengHei", 54, [System.Drawing.FontStyle]::Bold)
 $fontHeader   = New-Object System.Drawing.Font("Microsoft JhengHei", 22, [System.Drawing.FontStyle]::Bold)
@@ -185,14 +264,21 @@ $fontDay      = New-Object System.Drawing.Font("Microsoft JhengHei", 24)
 $fontDayToday = New-Object System.Drawing.Font("Microsoft JhengHei", 24, [System.Drawing.FontStyle]::Bold)
 $fontEvent    = New-Object System.Drawing.Font("Microsoft JhengHei", 12)
 
-$brushWhite = [System.Drawing.Brushes]::White
-$brushGray  = [System.Drawing.Brushes]::Silver
-$brushToday = [System.Drawing.Brushes]::OrangeRed
+# Title + day-number text use the configurable text color; the weekday header
+# (日 一 二 …) and the "+N 項" overflow line keep a fixed muted gray.
+$brushText  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.textColor))
+$brushGray  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.textColor))
+
+# Today's focus color: drawn opaque for the day number, and reused at reduced
+# alpha (80/255) for the highlight bar behind it - so the default #FF4500
+# reproduces the original OrangeRed look.
+$focusColor = Convert-HexToColor $settings.focusColor
+$brushToday = New-Object System.Drawing.SolidBrush($focusColor)
 
 $gridColor = [System.Drawing.Color]::FromArgb(60,60,60)
 $penGrid = New-Object System.Drawing.Pen($gridColor, 1)
 
-$todayHighlightColor = [System.Drawing.Color]::FromArgb(80,255,69,0)
+$todayHighlightColor = [System.Drawing.Color]::FromArgb(80, $focusColor.R, $focusColor.G, $focusColor.B)
 $brushTodayHighlight = New-Object System.Drawing.SolidBrush($todayHighlightColor)
 
 # The calendar is laid out against a "native" canvas the size of the full
@@ -217,7 +303,6 @@ $cellH = ($gridBottom - $gridTop) / $rows
 #     native canvas coordinates; TranslateTransform + ScaleTransform map them
 #     onto the wallpaper. Defaults (100% / center / middle / 0,0) yield the
 #     identity transform, i.e. the original full-screen output. ---
-$settings = Load-Settings
 $scale = $settings.scalePercent / 100.0
 $scaledW = $canvasW * $scale
 $scaledH = $canvasH * $scale
@@ -241,7 +326,7 @@ $graphics.ScaleTransform([single]$scale, [single]$scale)
 # Use {0:%M} not {0:M}: a lone "M" is .NET's MonthDay pattern (e.g. "8月1日"),
 # whereas "%M" is the numeric month.
 $titleText = "{0:yyyy} 年 {0:%M} 月" -f $Month
-$graphics.DrawString($titleText, $fontTitle, $brushWhite, $marginX, $marginTop)
+$graphics.DrawString($titleText, $fontTitle, $brushText, $marginX, $marginTop)
 
 $weekdays = @("日","一","二","三","四","五","六")
 for ($c = 0; $c -lt 7; $c++) {
@@ -269,7 +354,7 @@ for ($day = 1; $day -le $daysInMonth; $day++) {
 
     $isToday = ($today.Year -eq $firstDay.Year -and $today.Month -eq $firstDay.Month -and $today.Day -eq $day)
     $useFont = if ($isToday) { $fontDayToday } else { $fontDay }
-    $useBrush = if ($isToday) { $brushToday } else { $brushWhite }
+    $useBrush = if ($isToday) { $brushToday } else { $brushText }
 
     if ($isToday) {
         $graphics.FillRectangle($brushTodayHighlight, $x, $y, $cellW, 40)
