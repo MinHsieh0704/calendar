@@ -35,6 +35,17 @@ param(
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# Make this process DPI-aware BEFORE reading PrimaryScreen.Bounds, so on a high-DPI
+# display Bounds returns physical pixels instead of the scaled-down logical size.
+# Without this, the bitmap is built smaller than the screen and Windows upscales it
+# into the wallpaper -> blur. Harmless no-op on 100%-scaling machines.
+if (-not ('CalWidget.Win32Dpi' -as [type])) {
+    Add-Type -Namespace CalWidget -Name Win32Dpi -MemberDefinition @"
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+"@
+}
+[CalWidget.Win32Dpi]::SetProcessDPIAware() | Out-Null
+
 # When launched hidden (double-click .cmd / scheduled task / background refresh),
 # hide the console window this process inherited from cmd so no black box shows.
 # A brief flash may remain while cmd + PowerShell start up. Manual/preview runs
@@ -66,7 +77,7 @@ trap {
 # Data is stored in a "data" subfolder next to this script, not the user profile.
 # ------------------------------------------------------------------
 $DataFolder   = Join-Path $PSScriptRoot "data"
-$ImagePath    = Join-Path $DataFolder "calendar_wallpaper.jpg"
+$ImagePath    = Join-Path $DataFolder "calendar_wallpaper.png"
 $SettingsPath = Join-Path $DataFolder "settings.json"
 # Base photo the calendar is composited over when backgroundColor is 'transparent'.
 # It is a plain data file (never part of settings.json), written by the render
@@ -311,8 +322,10 @@ function Update-BaseWallpaper {
         $wp = (Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name WallPaper -ErrorAction Stop).WallPaper
         if ([string]::IsNullOrWhiteSpace($wp) -or -not (Test-Path -LiteralPath $wp)) { return }
         $wpFull = (Resolve-Path -LiteralPath $wp).Path
-        $ours = if (Test-Path -LiteralPath $ImagePath) { (Resolve-Path -LiteralPath $ImagePath).Path } else { $ImagePath }
-        if ($wpFull -ieq $ours) { return }  # never capture our own calendar render
+        # Never capture anything we wrote into data\ (our own render, past or present)
+        # as the base photo - a path guard that survives the output filename/format.
+        $dataFull = (Resolve-Path -LiteralPath $DataFolder).Path
+        if ($wpFull.StartsWith($dataFull, [System.StringComparison]::OrdinalIgnoreCase)) { return }
         Copy-Item -LiteralPath $wpFull -Destination $BaseWallpaperPath -Force
     } catch {
         Write-Warning "擷取目前桌布作為背景失敗: $_"
@@ -325,6 +338,15 @@ function Update-BaseWallpaper {
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $width  = $bounds.Width
 $height = $bounds.Height
+
+# Physical-to-logical pixel ratio of the primary screen (1.0 at 100%, 1.5 at 150%).
+# Because the process is now DPI-aware, FromHwnd(Zero).DpiX reports the physical DPI.
+# The whole calendar is laid out in logical coordinates (unchanged geometry) and a
+# single dpiScale world transform (below) supersamples it up to the physical-pixel
+# bitmap, so high-DPI output gains real resolution without changing the layout.
+$g0 = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+$dpiScale = $g0.DpiX / 96.0
+$g0.Dispose()
 
 $bitmap = New-Object System.Drawing.Bitmap $width, $height
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
@@ -402,12 +424,12 @@ $holidayHighlightColor = [System.Drawing.Color]::FromArgb(255, $holidayColor.R, 
 $brushHolidayHighlight = New-Object System.Drawing.SolidBrush($holidayHighlightColor)
 
 # The calendar is laid out against a "native" canvas the size of the full
-# screen (this reproduces the original full-screen positioning). The world
-# transform applied below then scales/positions the whole thing per the saved
-# settings, so none of the layout math or per-cell drawing needs to know about
-# scale/offset.
-$canvasW = $width
-$canvasH = $height
+# screen in LOGICAL pixels (this reproduces the original full-screen positioning).
+# The world transform applied below scales/positions the whole thing per the saved
+# settings AND supersamples logical->physical via dpiScale, so none of the layout
+# math or per-cell drawing needs to know about scale/offset or DPI.
+$canvasW = $width / $dpiScale
+$canvasH = $height / $dpiScale
 
 # layoutMode picks which three of the four 2x2 quadrants the months occupy (the
 # fourth is left empty):
@@ -472,26 +494,31 @@ $panels = @(
 )
 
 # --- Apply the saved size/position. Everything drawn after this point uses
-#     native canvas coordinates; TranslateTransform + ScaleTransform map them
-#     onto the wallpaper. Defaults (100% / center / middle / 0,0) yield the
-#     identity transform, i.e. the original full-screen output. ---
+#     logical canvas coordinates; the transforms below map them onto the
+#     physical-pixel wallpaper. Positioning math therefore uses the logical
+#     screen size ($canvasW/$canvasH). Defaults (100% / center / middle / 0,0)
+#     on a 100%-DPI screen yield the identity transform, i.e. the original
+#     full-screen output. ---
 $scale = $settings.scalePercent / 100.0
 $scaledW = $canvasW * $scale
 $scaledH = $canvasH * $scale
 
 switch ($settings.hAnchor) {
     'left'  { $posX = 0 }
-    'right' { $posX = $width - $scaledW }
-    default { $posX = ($width - $scaledW) / 2 }   # center
+    'right' { $posX = $canvasW - $scaledW }
+    default { $posX = ($canvasW - $scaledW) / 2 }   # center
 }
 switch ($settings.vAnchor) {
     'top'    { $posY = 0 }
-    'bottom' { $posY = $height - $scaledH }
-    default  { $posY = ($height - $scaledH) / 2 }  # middle
+    'bottom' { $posY = $canvasH - $scaledH }
+    default  { $posY = ($canvasH - $scaledH) / 2 }  # middle
 }
 $posX += $settings.offsetX
 $posY += $settings.offsetY
 
+# Prepend the supersample scale (GDI+ prepends, so this outermost transform maps
+# the logical layout up to the physical-pixel bitmap). Identity when dpiScale = 1.
+$graphics.ScaleTransform([single]$dpiScale, [single]$dpiScale)
 $graphics.TranslateTransform([single]$posX, [single]$posY)
 $graphics.ScaleTransform([single]$scale, [single]$scale)
 
@@ -626,7 +653,7 @@ foreach ($p in $panels) {
     Draw-Month $p.x $p.y $p.w $p.h $p.date $p.isFocus $evts $hols $dcs
 }
 
-$bitmap.Save($ImagePath, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+$bitmap.Save($ImagePath, [System.Drawing.Imaging.ImageFormat]::Png)
 $graphics.Dispose()
 $bitmap.Dispose()
 
