@@ -2,7 +2,6 @@
 # EXCEPT the shared holiday tables, which are version-controlled so the offline render
 # machine receives them (they are fetched on a connected machine by update-holidays.ps1).
 data/*
-!data/holidays-*.json
 
 # Claude Code local/personal files
 CLAUDE.local.md
