@@ -1,13 +1,17 @@
 ﻿<#
 .SYNOPSIS
-    Render a monthly calendar (including saved events, each with its own color)
-    and set it as the desktop wallpaper.
+    Render a three-month calendar (previous / current / next, each month with its
+    own saved events, each event in its own color) and set it as the desktop
+    wallpaper.
 
 .DESCRIPTION
-    Reads event data from a per-month JSON file (events-yyyy-MM.json, stored under
-    the .\data subfolder next to this script) and draws a calendar grid image.
-    If the rendered month matches the current real-world month, the image is
-    also applied as the desktop wallpaper.
+    Draws three month grids - the previous, current, and next month relative to
+    -Month - placed into a 2x2 quadrant grid whose arrangement is chosen by the
+    saved layoutMode (see the layout block). Every month shows its own events (read
+    from the per-month events-yyyy-MM.json files under the .\data subfolder next to
+    this script) and holiday/weekend styling; the current month is marked by a
+    brighter title and by today's highlight. If the current month matches the
+    real-world month, the image is also applied as the desktop wallpaper.
 
     Intended to be run:
       - once at logon (see register-scheduled-tasks.ps1)
@@ -15,8 +19,8 @@
       - automatically after edit-calendar-settings.ps1 saves a change
 
 .PARAMETER Month
-    The month to render, as a DateTime. Defaults to today. Only the Year/Month
-    portion is used.
+    The center (current) month, as a DateTime. Defaults to today. Only the
+    Year/Month portion is used; the previous and next months are derived from it.
 
 .NOTES
     No third-party installer required - uses only built-in .NET Framework classes.
@@ -189,6 +193,7 @@ function Get-DefaultSettings {
         textColor       = '#FFFFFF'     # month/year title + day numbers
         focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
         holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
+        layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see the layout block)
     }
 }
 
@@ -236,6 +241,11 @@ function Normalize-Settings($raw) {
         $hc = [string]$raw.holidayColor
     }
 
+    # layoutMode is an integer 1-4; anything out of range falls back to the default.
+    $lm = $d.layoutMode
+    if (($raw.PSObject.Properties.Name -contains 'layoutMode') -and `
+        [int]::TryParse([string]$raw.layoutMode, [ref]$n) -and $n -ge 1 -and $n -le 4) { $lm = $n }
+
     return [PSCustomObject]@{
         scalePercent    = $scale
         hAnchor         = $h
@@ -246,6 +256,7 @@ function Normalize-Settings($raw) {
         textColor       = $tc
         focusColor      = $fc
         holidayColor    = $hc
+        layoutMode      = $lm
     }
 }
 
@@ -325,17 +336,21 @@ if ($settings.backgroundColor -eq 'transparent') {
     $graphics.Clear((Convert-HexToColor $settings.backgroundColor))
 }
 
-$fontTitle    = New-Object System.Drawing.Font("Microsoft JhengHei", 54, [System.Drawing.FontStyle]::Bold)
-$fontHeader   = New-Object System.Drawing.Font("Microsoft JhengHei", 22, [System.Drawing.FontStyle]::Bold)
-$fontDay      = New-Object System.Drawing.Font("Microsoft JhengHei", 24)
-$fontDayToday = New-Object System.Drawing.Font("Microsoft JhengHei", 24, [System.Drawing.FontStyle]::Bold)
-$fontDayHoliday = New-Object System.Drawing.Font("Microsoft JhengHei", 24, [System.Drawing.FontStyle]::Bold)
-$fontEvent    = New-Object System.Drawing.Font("Microsoft JhengHei", 12)
+# Fonts and per-cell spacing are defined in the layout block below, once the
+# canvas size is known.
 
 # Title + day-number text use the configurable text color; the weekday header
 # (日 一 二 …) and the "+N 項" overflow line keep a fixed muted gray.
 $brushText  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.textColor))
 $brushGray  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.textColor))
+
+# The previous/next months flanking the current month get only their TITLE drawn
+# in this dimmed color - the text color at reduced alpha (130/255), a muted "gray"
+# that reads over either a solid fill or the background photo - as a subtle cue.
+# Their day cells (events, holidays, weekends) are drawn at full strength, exactly
+# like the current month.
+$textColorObj = Convert-HexToColor $settings.textColor
+$brushDim = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(130, $textColorObj.R, $textColorObj.G, $textColorObj.B))
 
 # Today's focus color: drawn opaque for the day number, and reused at reduced
 # alpha (80/255) for the highlight bar behind it - so the default #FF4500
@@ -357,22 +372,68 @@ $holidayHighlightColor = [System.Drawing.Color]::FromArgb(80, $holidayColor.R, $
 $brushHolidayHighlight = New-Object System.Drawing.SolidBrush($holidayHighlightColor)
 
 # The calendar is laid out against a "native" canvas the size of the full
-# screen (this reproduces the original full-screen layout). The world transform
-# applied below then scales/positions the whole thing per the saved settings, so
-# none of the layout math or per-cell drawing needs to know about scale/offset.
+# screen (this reproduces the original full-screen positioning). The world
+# transform applied below then scales/positions the whole thing per the saved
+# settings, so none of the layout math or per-cell drawing needs to know about
+# scale/offset.
 $canvasW = $width
 $canvasH = $height
 
-$marginX = 120
-$marginTop = 100
-$headerHeight = 90
-$weekdayHeaderHeight = 50
-$gridTop = $marginTop + $headerHeight + $weekdayHeaderHeight
-$gridBottom = $canvasH - 80
-$cols = 7
-$rows = 6
-$cellW = ($canvasW - 2 * $marginX) / $cols
-$cellH = ($gridBottom - $gridTop) / $rows
+# layoutMode picks which three of the four 2x2 quadrants the months occupy (the
+# fourth is left empty):
+#   1  [prev][cur] / [next].    next month bottom-left
+#   2  [prev][cur] / .[next]    next month bottom-right (under cur)
+#   3  [prev]. / [cur][next]    prev month alone top-left
+#   4  .[prev] / [cur][next]    prev month alone top-right
+# Each month is drawn into its own rectangle {x,y,w,h}; Draw-Month (below) derives
+# all cell geometry from it. All panels share one set of font sizes and spacing
+# (defined below), since every arrangement uses the same half-size quadrants.
+$prevDate = $Month.AddMonths(-1)
+$nextDate = $Month.AddMonths(1)
+
+# Events + holidays for all three months (previous / current / next) so every panel
+# shows its own schedule and holiday styling. Holidays load per-year, so a neighbour
+# in an adjacent year uses that year's file (or the weekend fallback when it is
+# absent offline). $events / $holidays (loaded above) cover the current month.
+$eventsPrev   = Load-MonthEvents $prevDate
+$eventsNext   = Load-MonthEvents $nextDate
+$holidaysPrev = Load-Holidays $prevDate
+$holidaysNext = Load-Holidays $nextDate
+
+$fontTitle      = New-Object System.Drawing.Font("Microsoft JhengHei", 26, [System.Drawing.FontStyle]::Bold)
+$fontHeader     = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
+$fontDay        = New-Object System.Drawing.Font("Microsoft JhengHei", 12)
+$fontDayToday   = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
+$fontDayHoliday = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
+# Event text at 1.5x the original size for readability (holiday names share it);
+# $lineH grows to match. Fewer chars fit per line, so $truncLen shrinks.
+$fontEvent      = New-Object System.Drawing.Font("Microsoft JhengHei", 13)
+# Half-height cells are tighter vertically, so cap events at 2 body lines.
+$titleAreaH = 52; $headerAreaH = 30; $barH = 26; $bodyTop = 29; $lineH = 26
+$truncLen = 7; $maxBodyLines = 2
+
+# Panel geometry. With these zeroed margins/gaps the four quadrants tile the full
+# width and (canvasH - bottom margin) height edge-to-edge; raise $outerX / $gapX to
+# inset them. $gapY mirrors $gapX so the vertical and horizontal gaps stay equal.
+$outerX = 0; $outerTop = 0; $outerBottom = 60; $gapX = 0; $gapY = 10
+$panelW = ($canvasW - 2 * $outerX - $gapX) / 2
+$panelH = ($canvasH - $outerTop - $outerBottom - $gapY) / 2
+$colX = @($outerX, ($outerX + $panelW + $gapX))       # left / right column X
+$rowY = @($outerTop, ($outerTop + $panelH + $gapY))   # top / bottom row Y
+
+# (row, col) of prev / cur / next for each 2x2 mode.
+switch ($settings.layoutMode) {
+    1       { $prevRC = @(0,0); $curRC = @(0,1); $nextRC = @(1,0) }  # next bottom-left
+    2       { $prevRC = @(0,0); $curRC = @(0,1); $nextRC = @(1,1) }  # next bottom-right
+    3       { $prevRC = @(0,0); $curRC = @(1,0); $nextRC = @(1,1) }  # prev alone top-left
+    4       { $prevRC = @(0,1); $curRC = @(1,0); $nextRC = @(1,1) }  # prev alone top-right
+    default { $prevRC = @(0,0); $curRC = @(0,1); $nextRC = @(1,0) }
+}
+$panels = @(
+    [PSCustomObject]@{ date = $prevDate; isFocus = $false; x = $colX[$prevRC[1]]; y = $rowY[$prevRC[0]]; w = $panelW; h = $panelH }
+    [PSCustomObject]@{ date = $Month;    isFocus = $true;  x = $colX[$curRC[1]];  y = $rowY[$curRC[0]];  w = $panelW; h = $panelH }
+    [PSCustomObject]@{ date = $nextDate; isFocus = $false; x = $colX[$nextRC[1]]; y = $rowY[$nextRC[0]]; w = $panelW; h = $panelH }
+)
 
 # --- Apply the saved size/position. Everything drawn after this point uses
 #     native canvas coordinates; TranslateTransform + ScaleTransform map them
@@ -398,91 +459,124 @@ $posY += $settings.offsetY
 $graphics.TranslateTransform([single]$posX, [single]$posY)
 $graphics.ScaleTransform([single]$scale, [single]$scale)
 
-# Use {0:%M} not {0:M}: a lone "M" is .NET's MonthDay pattern (e.g. "8月1日"),
-# whereas "%M" is the numeric month.
-$titleText = "{0:yyyy} 年 {0:%M} 月" -f $Month
-$graphics.DrawString($titleText, $fontTitle, $brushText, $marginX, $marginTop)
-
 $weekdays = @("日","一","二","三","四","五","六")
-for ($c = 0; $c -lt 7; $c++) {
-    $x = $marginX + $c * $cellW
-    $y = $marginTop + $headerHeight
-    $graphics.DrawString($weekdays[$c], $fontHeader, $brushGray, $x + 10, $y)
-}
-
-$firstDay = Get-Date -Year $Month.Year -Month $Month.Month -Day 1
-$daysInMonth = [DateTime]::DaysInMonth($firstDay.Year, $firstDay.Month)
-$startCol = [int]$firstDay.DayOfWeek
 $today = Get-Date
 
-for ($day = 1; $day -le $daysInMonth; $day++) {
-    $index = $startCol + $day - 1
-    $col = $index % 7
-    # Use Floor, not [int] casting: [int] rounds to nearest (banker's rounding),
-    # which would push index 4/5/6 into row 1 instead of row 0.
-    $row = [int][math]::Floor($index / 7)
+# Draw one month into its panel rectangle. Every month renders the full treatment -
+# its own events, holiday/weekend styling, and holiday names. Two things mark the
+# current month: its title is drawn in the bright text color (neighbours get the
+# dimmed color) and today's highlight naturally lands in it. Cell geometry is derived
+# from the rectangle, so the same routine serves both the 1-row and 2x2 layouts.
+# Reads fonts, brushes, and the profile spacing constants ($titleAreaH, $barH,
+# $bodyTop, $lineH, $truncLen, $maxBodyLines) from the enclosing script scope.
+function Draw-Month {
+    param($px, $py, $pw, $ph, [DateTime]$mDate, [bool]$isFocus, [hashtable]$mEvents, [hashtable]$mHolidays)
 
-    $x = $marginX + $col * $cellW
-    $y = $gridTop + $row * $cellH
+    $firstDay = Get-Date -Year $mDate.Year -Month $mDate.Month -Day 1
+    $daysInMonth = [DateTime]::DaysInMonth($firstDay.Year, $firstDay.Month)
+    $startCol = [int]$firstDay.DayOfWeek
 
-    $graphics.DrawRectangle($penGrid, $x, $y, $cellW, $cellH)
+    $cellW = $pw / 7
+    $gridTop = $py + $titleAreaH + $headerAreaH
+    # Fill the grid area with exactly the number of week-rows this month spans (4-6)
+    # instead of a fixed 6, so day cells are as tall as possible (up to ~1.5x the old
+    # fixed-6-row height for short months) while never overflowing the panel.
+    $rowsNeeded = [int][math]::Ceiling(($startCol + $daysInMonth) / 7.0)
+    $cellH = ($py + $ph - $gridTop) / $rowsNeeded
 
-    $dateKey = "{0:yyyy-MM-dd}" -f (Get-Date -Year $firstDay.Year -Month $firstDay.Month -Day $day)
-    $isToday = ($today.Year -eq $firstDay.Year -and $today.Month -eq $firstDay.Month -and $today.Day -eq $day)
+    # Month title. Use {0:%M} not {0:M}: a lone "M" is .NET's MonthDay pattern
+    # (e.g. "8月1日"), whereas "%M" is the numeric month. The current month's title is
+    # bright; the neighbouring months' titles are dimmed as a subtle cue.
+    $titleText = "{0:yyyy} 年 {0:%M} 月" -f $mDate
+    $titleBrush = if ($isFocus) { $brushText } else { $brushDim }
+    $graphics.DrawString($titleText, $fontTitle, $titleBrush, $px, $py)
 
-    # Holiday / weekend focus. When a holiday record exists, trust its isHoliday flag
-    # (so a make-up workday 補班 on a Saturday is correctly NOT treated as a holiday);
-    # only fall back to the plain weekend rule (col 0/6 = Sun/Sat) when no record is
-    # available offline.
-    $holidayRec = if ($holidays.ContainsKey($dateKey)) { $holidays[$dateKey] } else { $null }
-    if ($holidayRec) {
-        $isHolidayDay = [bool]$holidayRec.isHoliday
-    } else {
-        $isHolidayDay = ($col -eq 0 -or $col -eq 6)
+    # Weekday header row (日 一 二 …).
+    for ($c = 0; $c -lt 7; $c++) {
+        $graphics.DrawString($weekdays[$c], $fontHeader, $brushGray, ($px + $c * $cellW + 6), ($py + $titleAreaH))
     }
 
-    # Today takes visual precedence over the holiday styling.
-    if ($isToday) {
-        $useFont = $fontDayToday; $useBrush = $brushToday
-        $graphics.FillRectangle($brushTodayHighlight, $x, $y, $cellW, 40)
-    } elseif ($isHolidayDay) {
-        $useFont = $fontDayHoliday; $useBrush = $brushHoliday
-        $graphics.FillRectangle($brushHolidayHighlight, $x, $y, $cellW, 40)
-    } else {
-        $useFont = $fontDay; $useBrush = $brushText
-    }
+    for ($day = 1; $day -le $daysInMonth; $day++) {
+        $index = $startCol + $day - 1
+        $col = $index % 7
+        # Use Floor, not [int] casting: [int] rounds to nearest (banker's rounding),
+        # which would push index 4/5/6 into row 1 instead of row 0.
+        $row = [int][math]::Floor($index / 7)
 
-    $graphics.DrawString("$day", $useFont, $useBrush, $x + 8, $y + 4)
+        $x = $px + $col * $cellW
+        $y = $gridTop + $row * $cellH
 
-    # Holiday name label (e.g. 春節, 國慶日). Only for real holidays with a description;
-    # drawn as the first body line in the holiday color, pushing user events down one row.
-    $bodyLine = 0
-    if ($holidayRec -and $holidayRec.isHoliday -and -not [string]::IsNullOrWhiteSpace($holidayRec.description)) {
-        $hname = [string]$holidayRec.description
-        if ($hname.Length -gt 12) { $hname = $hname.Substring(0,12) + "…" }
-        $graphics.DrawString($hname, $fontEvent, $brushHoliday, $x + 8, $y + 44)
-        $bodyLine = 1
-    }
+        $graphics.DrawRectangle($penGrid, $x, $y, $cellW, $cellH)
 
-    if ($events.ContainsKey($dateKey) -and $events[$dateKey].Count -gt 0) {
-        $dayEvents = $events[$dateKey]
-        # Keep the cell body to at most 3 lines total, reserving the holiday-name line.
-        $maxLines = [Math]::Min(3 - $bodyLine, $dayEvents.Count)
-        for ($i = 0; $i -lt $maxLines; $i++) {
-            $eventItem = $dayEvents[$i]
-            $text = [string]$eventItem.text
-            if ($text.Length -gt 12) { $text = $text.Substring(0,12) + "…" }
-            $eventColor = Convert-HexToColor $eventItem.color
-            $eventBrush = New-Object System.Drawing.SolidBrush($eventColor)
-            $ey = $y + 44 + (($i + $bodyLine) * 20)
-            $graphics.DrawString("• $text", $fontEvent, $eventBrush, $x + 8, $ey)
-            $eventBrush.Dispose()
+        $dateKey = "{0:yyyy-MM-dd}" -f (Get-Date -Year $firstDay.Year -Month $firstDay.Month -Day $day)
+        $isToday = ($today.Year -eq $firstDay.Year -and $today.Month -eq $firstDay.Month -and $today.Day -eq $day)
+
+        # Holiday / weekend focus. When a holiday record exists, trust its isHoliday flag
+        # (so a make-up workday 補班 on a Saturday is correctly NOT treated as a holiday);
+        # only fall back to the plain weekend rule (col 0/6 = Sun/Sat) when no record is
+        # available offline.
+        $holidayRec = if ($mHolidays.ContainsKey($dateKey)) { $mHolidays[$dateKey] } else { $null }
+        if ($holidayRec) {
+            $isHolidayDay = [bool]$holidayRec.isHoliday
+        } else {
+            $isHolidayDay = ($col -eq 0 -or $col -eq 6)
         }
-        if ($dayEvents.Count -gt $maxLines) {
-            $ey = $y + 44 + (($maxLines + $bodyLine) * 20)
-            $graphics.DrawString("+$($dayEvents.Count - $maxLines) 項", $fontEvent, $brushGray, $x + 8, $ey)
+
+        # Today takes visual precedence over the holiday styling.
+        if ($isToday) {
+            $useFont = $fontDayToday; $useBrush = $brushToday
+            $graphics.FillRectangle($brushTodayHighlight, $x, $y, $cellW, $barH)
+        } elseif ($isHolidayDay) {
+            $useFont = $fontDayHoliday; $useBrush = $brushHoliday
+            $graphics.FillRectangle($brushHolidayHighlight, $x, $y, $cellW, $barH)
+        } else {
+            $useFont = $fontDay; $useBrush = $brushText
+        }
+
+        # Holiday name label (e.g. 春節, 國慶日). Only for real holidays with a description;
+        # drawn as the first body line in the holiday color, pushing user events down one row.
+        $bodyLine = 0
+        if ($holidayRec -and $holidayRec.isHoliday -and -not [string]::IsNullOrWhiteSpace($holidayRec.description)) {
+            $hname = [string]$holidayRec.description
+            if ($hname.Length -gt $truncLen) { $hname = $hname.Substring(0, $truncLen) + "…" }
+            $graphics.DrawString($hname, $fontEvent, $brushHoliday, ($x + 6), ($y + $bodyTop))
+            $bodyLine = 1
+        }
+
+        if ($mEvents.ContainsKey($dateKey) -and $mEvents[$dateKey].Count -gt 0) {
+            $dayEvents = $mEvents[$dateKey]
+
+            $dayEventCount = $dayEvents.Count
+            $graphics.DrawString("$day ( $dayEventCount )", $useFont, $useBrush, ($x + 6), ($y + 3))
+
+            # Keep the cell body to at most $maxBodyLines lines, reserving the holiday-name line.
+            $maxLines = [Math]::Min($maxBodyLines - $bodyLine, $dayEvents.Count)
+            for ($i = 0; $i -lt $maxLines; $i++) {
+                $eventItem = $dayEvents[$i]
+                $text = [string]$eventItem.text
+                if ($text.Length -gt $truncLen) { $text = $text.Substring(0, $truncLen) + "…" }
+                $eventColor = Convert-HexToColor $eventItem.color
+                $eventBrush = New-Object System.Drawing.SolidBrush($eventColor)
+                $ey = $y + $bodyTop + (($i + $bodyLine) * $lineH)
+                $graphics.DrawString("• $text", $fontEvent, $eventBrush, ($x + 6), $ey)
+                $eventBrush.Dispose()
+            }
+        } else {
+            $graphics.DrawString("$day", $useFont, $useBrush, ($x + 6), ($y + 3))
         }
     }
+}
+
+# Each panel draws its own month's events and holidays.
+foreach ($p in $panels) {
+    if ($p.isFocus) {
+        $evts = $events;     $hols = $holidays
+    } elseif ($p.date -lt $Month) {
+        $evts = $eventsPrev; $hols = $holidaysPrev
+    } else {
+        $evts = $eventsNext; $hols = $holidaysNext
+    }
+    Draw-Month $p.x $p.y $p.w $p.h $p.date $p.isFocus $evts $hols
 }
 
 $bitmap.Save($ImagePath, [System.Drawing.Imaging.ImageFormat]::Jpeg)

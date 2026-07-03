@@ -177,6 +177,7 @@ function Get-DefaultSettings {
         textColor       = '#FFFFFF'     # month/year title + day numbers
         focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
         holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
+        layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see render script)
     }
 }
 
@@ -224,6 +225,11 @@ function Normalize-Settings($raw) {
         $hc = [string]$raw.holidayColor
     }
 
+    # layoutMode is an integer 1-4; anything out of range falls back to the default.
+    $lm = $d.layoutMode
+    if (($raw.PSObject.Properties.Name -contains 'layoutMode') -and `
+        [int]::TryParse([string]$raw.layoutMode, [ref]$n) -and $n -ge 1 -and $n -le 4) { $lm = $n }
+
     return [PSCustomObject]@{
         scalePercent    = $scale
         hAnchor         = $h
@@ -234,6 +240,7 @@ function Normalize-Settings($raw) {
         textColor       = $tc
         focusColor      = $fc
         holidayColor    = $hc
+        layoutMode      = $lm
     }
 }
 
@@ -448,7 +455,7 @@ function Show-WallpaperSettingsDialog {
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "桌布設定 (尺寸/位置/顏色)"
-    $dlg.Size = New-Object System.Drawing.Size(380, 680)
+    $dlg.Size = New-Object System.Drawing.Size(380, 712)
     $dlg.StartPosition = 'CenterScreen'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -631,16 +638,40 @@ function Show-WallpaperSettingsDialog {
     $holidayHint.ForeColor = [System.Drawing.Color]::Gray
     $dlg.Controls.Add($holidayHint)
 
+    $lblLayout = New-Object System.Windows.Forms.Label
+    $lblLayout.Text = "排版方式"
+    $lblLayout.Location = New-Object System.Drawing.Point(15, 578)
+    $lblLayout.Size = New-Object System.Drawing.Size(90, 24)
+    $dlg.Controls.Add($lblLayout)
+
+    # Three-month arrangement. Index + 1 == layoutMode (1-4, all 2x2 grid variants).
+    # Order/labels mirror the render script's layout block.
+    $layoutNames = @(
+        "1. 田字 · 次月左下",
+        "2. 田字 · 次月右下",
+        "3. 田字 · 前月左上",
+        "4. 田字 · 前月右上"
+    )
+    $cmbLayout = New-Object System.Windows.Forms.ComboBox
+    $cmbLayout.Location = New-Object System.Drawing.Point(110, 575)
+    $cmbLayout.Size = New-Object System.Drawing.Size(250, 24)
+    $cmbLayout.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cmbLayout.Items.AddRange($layoutNames)
+    $lmIdx = $current.layoutMode - 1
+    if ($lmIdx -lt 0 -or $lmIdx -gt 3) { $lmIdx = 0 }
+    $cmbLayout.SelectedIndex = $lmIdx
+    $dlg.Controls.Add($cmbLayout)
+
     $okButton = New-Object System.Windows.Forms.Button
     $okButton.Text = "確定"
-    $okButton.Location = New-Object System.Drawing.Point(95, 592)
+    $okButton.Location = New-Object System.Drawing.Point(95, 620)
     $okButton.Size = New-Object System.Drawing.Size(90, 32)
     $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($okButton)
 
     $cancelButton = New-Object System.Windows.Forms.Button
     $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(205, 592)
+    $cancelButton.Location = New-Object System.Drawing.Point(205, 620)
     $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
     $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($cancelButton)
@@ -662,6 +693,7 @@ function Show-WallpaperSettingsDialog {
             textColor       = $st.text
             focusColor      = $st.focus
             holidayColor    = $st.holiday
+            layoutMode      = ($cmbLayout.SelectedIndex + 1)
         }
         Save-Settings $newSettings
 
