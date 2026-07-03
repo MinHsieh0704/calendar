@@ -1,12 +1,13 @@
 ﻿<#
 .SYNOPSIS
-    Interactive dialog to add/view/delete calendar events (each with its own color)
+    Interactive dialog to add/view/edit/delete calendar events (each with its own color)
     and to configure the calendar's size and position on the wallpaper.
 
 .DESCRIPTION
     Events (per date):
       - pick a date using the built-in calendar control,
-      - existing events for that date are listed with a color swatch; select one and delete it,
+      - existing events for that date are listed with a color swatch; select one and
+        delete it, or double-click / click "編輯選取的行程" to change its text and color,
       - pick a color, type new event text, click "新增" to add it to that date.
     Events are saved one JSON file per month to .\data\events-yyyy-MM.json.
 
@@ -419,6 +420,12 @@ $deleteButton.Location = New-Object System.Drawing.Point(10, 390)
 $deleteButton.Size = New-Object System.Drawing.Size(150, 28)
 $form.Controls.Add($deleteButton)
 
+$editButton = New-Object System.Windows.Forms.Button
+$editButton.Text = "編輯選取的行程"
+$editButton.Location = New-Object System.Drawing.Point(170, 390)
+$editButton.Size = New-Object System.Drawing.Size(150, 28)
+$form.Controls.Add($editButton)
+
 # --- Step 2.3: add new event (with color picker) ---
 $newEventLabel = New-Object System.Windows.Forms.Label
 $newEventLabel.Text = "新增:"
@@ -797,6 +804,89 @@ function Show-WallpaperSettingsDialog {
     return $saved
 }
 
+# Modal dialog to edit an existing event's text and color. Seeded from $item
+# ({text,color}); returns a new {text,color} PSCustomObject on OK, or $null on
+# cancel (or when the text is left blank, mirroring the "新增" empty-text guard).
+function Show-EventEditDialog($item) {
+    # Working color state, mutated by the 選色 closure below (same pattern as Add-ColorRow).
+    $st = @{ color = $item.color }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "編輯行程"
+    $dlg.Size = New-Object System.Drawing.Size(370, 190)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+
+    $lblText = New-Object System.Windows.Forms.Label
+    $lblText.Text = "行程內容"
+    $lblText.Location = New-Object System.Drawing.Point(15, 20)
+    $lblText.Size = New-Object System.Drawing.Size(75, 24)
+    $dlg.Controls.Add($lblText)
+
+    $txtEdit = New-Object System.Windows.Forms.TextBox
+    $txtEdit.Location = New-Object System.Drawing.Point(95, 17)
+    $txtEdit.Size = New-Object System.Drawing.Size(250, 24)
+    $txtEdit.Text = [string]$item.text
+    $dlg.Controls.Add($txtEdit)
+
+    $lblColor = New-Object System.Windows.Forms.Label
+    $lblColor.Text = "顏色"
+    $lblColor.Location = New-Object System.Drawing.Point(15, 60)
+    $lblColor.Size = New-Object System.Drawing.Size(75, 24)
+    $dlg.Controls.Add($lblColor)
+
+    $swatch = New-Object System.Windows.Forms.Panel
+    $swatch.Location = New-Object System.Drawing.Point(95, 57)
+    $swatch.Size = New-Object System.Drawing.Size(28, 24)
+    $swatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $swatch.BackColor = Convert-HexToColor $st.color
+    $dlg.Controls.Add($swatch)
+
+    $btnColor = New-Object System.Windows.Forms.Button
+    $btnColor.Text = "選色"
+    $btnColor.Location = New-Object System.Drawing.Point(130, 55)
+    $btnColor.Size = New-Object System.Drawing.Size(60, 28)
+    $btnColor.Add_Click({
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.Color = $swatch.BackColor
+        $cd.FullOpen = $true
+        if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $st.color = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+            $swatch.BackColor = $cd.Color
+        }
+    }.GetNewClosure())
+    $dlg.Controls.Add($btnColor)
+
+    $okButton = New-Object System.Windows.Forms.Button
+    $okButton.Text = "確定"
+    $okButton.Location = New-Object System.Drawing.Point(85, 110)
+    $okButton.Size = New-Object System.Drawing.Size(90, 32)
+    $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($okButton)
+
+    $cancelButton = New-Object System.Windows.Forms.Button
+    $cancelButton.Text = "取消"
+    $cancelButton.Location = New-Object System.Drawing.Point(190, 110)
+    $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
+    $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($cancelButton)
+
+    $dlg.AcceptButton = $okButton
+    $dlg.CancelButton = $cancelButton
+
+    $result = $dlg.ShowDialog()
+    $edited = $null
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and `
+        -not [string]::IsNullOrWhiteSpace($txtEdit.Text)) {
+        $edited = [PSCustomObject]@{ text = $txtEdit.Text; color = $st.color }
+    }
+    $dlg.Dispose()
+    return $edited
+}
+
 $calendar.Add_DateSelected({
     param($sender, $e)
     $script:SelectedDate = $e.Start
@@ -847,6 +937,34 @@ $deleteButton.Add_Click({
     Refresh-EventsList
     Invoke-WallpaperRefresh $script:SelectedDate
 })
+
+# Shared by the "編輯選取的行程" button and double-clicking a list item.
+function Edit-SelectedEvent {
+    if ($listBox.SelectedIndex -lt 0) {
+        [System.Windows.Forms.MessageBox]::Show("請先選取要編輯的行程。", "提示") | Out-Null
+        return
+    }
+    $selectedIndex = $listBox.SelectedIndex
+    $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
+
+    $edited = Show-EventEditDialog $listBox.Items[$selectedIndex]
+    if ($null -eq $edited) { return }
+
+    # Rebuild the list, replacing only the selected index so duplicate-text
+    # entries are handled correctly (mirrors the delete handler's approach).
+    $items = @()
+    for ($i = 0; $i -lt $listBox.Items.Count; $i++) {
+        if ($i -eq $selectedIndex) { $items += $edited } else { $items += $listBox.Items[$i] }
+    }
+    $script:CurrentMonthEvents[$dateKey] = $items
+
+    Save-MonthEvents $script:SelectedDate $script:CurrentMonthEvents
+    Refresh-EventsList
+    Invoke-WallpaperRefresh $script:SelectedDate
+}
+
+$editButton.Add_Click({ Edit-SelectedEvent })
+$listBox.Add_DoubleClick({ Edit-SelectedEvent })
 
 $addButton.Add_Click({
     if ([string]::IsNullOrWhiteSpace($textBox.Text)) {
