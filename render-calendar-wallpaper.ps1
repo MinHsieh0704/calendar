@@ -120,6 +120,36 @@ function Load-MonthEvents([DateTime]$date) {
     }
 }
 
+# Per-day background colors for the given month. Reads data\day-colors-yyyy-MM.json,
+# a flat { "yyyy-MM-dd": "#RRGGBB" } map, into a hashtable keyed by date. Malformed
+# hex values are skipped; a missing file yields an empty table (no day gets a fill).
+# NOTE: Get-DayColorsFilePath / Load-DayColors are DUPLICATED in
+# edit-calendar-settings.ps1 (which also has the edit-only Save-DayColors); keep both
+# copies in sync, exactly like the event and settings helpers.
+function Get-DayColorsFilePath([DateTime]$date) {
+    $fileName = "day-colors-{0:yyyy-MM}.json" -f $date
+    return (Join-Path $DataFolder $fileName)
+}
+
+function Load-DayColors([DateTime]$date) {
+    $path = Get-DayColorsFilePath $date
+    if (-not (Test-Path $path)) { return @{} }
+    try {
+        $json = Get-Content -Path $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return @{} }
+        $obj = $json | ConvertFrom-Json
+        $result = @{}
+        foreach ($prop in $obj.PSObject.Properties) {
+            $hex = [string]$prop.Value
+            if (Test-HexColor $hex) { $result[$prop.Name] = $hex }
+        }
+        return $result
+    } catch {
+        Write-Warning "Failed to read $path, treating month as having no day colors. Error: $_"
+        return @{}
+    }
+}
+
 # Load the pre-fetched Taiwan holiday table for the given month's year. Reads the
 # offline data\holidays-yyyy.json produced by update-holidays.ps1 - this render script
 # NEVER performs network I/O (the target machine is offline; a network call would just
@@ -361,14 +391,14 @@ $brushToday = New-Object System.Drawing.SolidBrush($focusColor)
 $gridColor = [System.Drawing.Color]::FromArgb(60,60,60)
 $penGrid = New-Object System.Drawing.Pen($gridColor, 1)
 
-$todayHighlightColor = [System.Drawing.Color]::FromArgb(80, $focusColor.R, $focusColor.G, $focusColor.B)
+$todayHighlightColor = [System.Drawing.Color]::FromArgb(255, $focusColor.R, $focusColor.G, $focusColor.B)
 $brushTodayHighlight = New-Object System.Drawing.SolidBrush($todayHighlightColor)
 
 # Holiday focus color: the day number + name label are drawn opaque; the highlight bar
 # behind the number reuses it at reduced alpha (80/255), mirroring the today treatment.
 $holidayColor = Convert-HexToColor $settings.holidayColor
 $brushHoliday = New-Object System.Drawing.SolidBrush($holidayColor)
-$holidayHighlightColor = [System.Drawing.Color]::FromArgb(80, $holidayColor.R, $holidayColor.G, $holidayColor.B)
+$holidayHighlightColor = [System.Drawing.Color]::FromArgb(255, $holidayColor.R, $holidayColor.G, $holidayColor.B)
 $brushHolidayHighlight = New-Object System.Drawing.SolidBrush($holidayHighlightColor)
 
 # The calendar is laid out against a "native" canvas the size of the full
@@ -399,6 +429,12 @@ $eventsPrev   = Load-MonthEvents $prevDate
 $eventsNext   = Load-MonthEvents $nextDate
 $holidaysPrev = Load-Holidays $prevDate
 $holidaysNext = Load-Holidays $nextDate
+
+# Per-day background colors for all three months (previous / current / next), so every
+# panel can fill its own days. Missing files yield empty tables (no fills).
+$dayColors     = Load-DayColors $Month
+$dayColorsPrev = Load-DayColors $prevDate
+$dayColorsNext = Load-DayColors $nextDate
 
 $fontTitle      = New-Object System.Drawing.Font("Microsoft JhengHei", 26, [System.Drawing.FontStyle]::Bold)
 $fontHeader     = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
@@ -470,7 +506,7 @@ $today = Get-Date
 # Reads fonts, brushes, and the profile spacing constants ($titleAreaH, $barH,
 # $bodyTop, $lineH, $truncLen, $maxBodyLines) from the enclosing script scope.
 function Draw-Month {
-    param($px, $py, $pw, $ph, [DateTime]$mDate, [bool]$isFocus, [hashtable]$mEvents, [hashtable]$mHolidays)
+    param($px, $py, $pw, $ph, [DateTime]$mDate, [bool]$isFocus, [hashtable]$mEvents, [hashtable]$mHolidays, [hashtable]$mDayColors)
 
     $firstDay = Get-Date -Year $mDate.Year -Month $mDate.Month -Day 1
     $daysInMonth = [DateTime]::DaysInMonth($firstDay.Year, $firstDay.Month)
@@ -506,9 +542,20 @@ function Draw-Month {
         $x = $px + $col * $cellW
         $y = $gridTop + $row * $cellH
 
+        $dateKey = "{0:yyyy-MM-dd}" -f (Get-Date -Year $firstDay.Year -Month $firstDay.Month -Day $day)
+
+        # Per-day background color: an optional solid fill covering the whole cell,
+        # drawn first - under the grid outline, the today/holiday highlight bar, the
+        # holiday name and the events - so it reads as that day's background. Days with
+        # no saved color get no fill. Set/cleared per date in edit-calendar-settings.ps1.
+        if ($mDayColors.ContainsKey($dateKey)) {
+            $dayBgBrush = New-Object System.Drawing.SolidBrush((Convert-HexToColor $mDayColors[$dateKey]))
+            $graphics.FillRectangle($dayBgBrush, $x, $y, $cellW, $cellH)
+            $dayBgBrush.Dispose()
+        }
+
         $graphics.DrawRectangle($penGrid, $x, $y, $cellW, $cellH)
 
-        $dateKey = "{0:yyyy-MM-dd}" -f (Get-Date -Year $firstDay.Year -Month $firstDay.Month -Day $day)
         $isToday = ($today.Year -eq $firstDay.Year -and $today.Month -eq $firstDay.Month -and $today.Day -eq $day)
 
         # Holiday / weekend focus. When a holiday record exists, trust its isHoliday flag
@@ -524,11 +571,11 @@ function Draw-Month {
 
         # Today takes visual precedence over the holiday styling.
         if ($isToday) {
-            $useFont = $fontDayToday; $useBrush = $brushToday
-            $graphics.FillRectangle($brushTodayHighlight, $x, $y, $cellW, $barH)
+            $useFont = $fontDayToday; $useBrush = $brushText
+            $graphics.FillRectangle($brushTodayHighlight, $x + 1, $y + 1, $cellW - 2, $barH - 2)
         } elseif ($isHolidayDay) {
-            $useFont = $fontDayHoliday; $useBrush = $brushHoliday
-            $graphics.FillRectangle($brushHolidayHighlight, $x, $y, $cellW, $barH)
+            $useFont = $fontDayHoliday; $useBrush = $brushText
+            $graphics.FillRectangle($brushHolidayHighlight, $x + 1, $y + 1, $cellW - 2, $barH - 2)
         } else {
             $useFont = $fontDay; $useBrush = $brushText
         }
@@ -570,13 +617,13 @@ function Draw-Month {
 # Each panel draws its own month's events and holidays.
 foreach ($p in $panels) {
     if ($p.isFocus) {
-        $evts = $events;     $hols = $holidays
+        $evts = $events;     $hols = $holidays;     $dcs = $dayColors
     } elseif ($p.date -lt $Month) {
-        $evts = $eventsPrev; $hols = $holidaysPrev
+        $evts = $eventsPrev; $hols = $holidaysPrev; $dcs = $dayColorsPrev
     } else {
-        $evts = $eventsNext; $hols = $holidaysNext
+        $evts = $eventsNext; $hols = $holidaysNext; $dcs = $dayColorsNext
     }
-    Draw-Month $p.x $p.y $p.w $p.h $p.date $p.isFocus $evts $hols
+    Draw-Month $p.x $p.y $p.w $p.h $p.date $p.isFocus $evts $hols $dcs
 }
 
 $bitmap.Save($ImagePath, [System.Drawing.Imaging.ImageFormat]::Jpeg)

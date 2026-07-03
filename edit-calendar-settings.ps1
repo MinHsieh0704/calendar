@@ -124,6 +124,48 @@ function Save-MonthEvents([DateTime]$date, $table) {
     }
 }
 
+# Per-day background colors: data\day-colors-yyyy-MM.json, a flat
+# { "yyyy-MM-dd": "#RRGGBB" } map. Get-DayColorsFilePath / Load-DayColors mirror the
+# render script's copies (keep in sync); Save-DayColors is edit-side only, like
+# Save-MonthEvents / Save-Settings. Malformed hex entries are skipped on read.
+function Get-DayColorsFilePath([DateTime]$date) {
+    $fileName = "day-colors-{0:yyyy-MM}.json" -f $date
+    return (Join-Path $DataFolder $fileName)
+}
+
+function Load-DayColors([DateTime]$date) {
+    $path = Get-DayColorsFilePath $date
+    if (-not (Test-Path $path)) { return @{} }
+    try {
+        $json = Get-Content -Path $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return @{} }
+        $obj = $json | ConvertFrom-Json
+        $result = @{}
+        foreach ($prop in $obj.PSObject.Properties) {
+            $hex = [string]$prop.Value
+            if (Test-HexColor $hex) { $result[$prop.Name] = $hex }
+        }
+        return $result
+    } catch {
+        Write-Warning "Failed to read $path, treating month as having no day colors. Error: $_"
+        return @{}
+    }
+}
+
+function Save-DayColors([DateTime]$date, $table) {
+    $path = Get-DayColorsFilePath $date
+    try {
+        if ($table.Count -eq 0) {
+            # No colors left this month: remove the file instead of leaving an empty map.
+            if (Test-Path $path) { Remove-Item -LiteralPath $path -Force }
+            return
+        }
+        $table | ConvertTo-Json -Depth 5 | Set-Content -Path $path -Encoding UTF8
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("儲存每日背景色失敗: $_", "錯誤") | Out-Null
+    }
+}
+
 function Invoke-WallpaperRefresh([DateTime]$date) {
     if (-not (Test-Path $RenderScript)) {
         Write-Warning "找不到 render-calendar-wallpaper.ps1,略過桌布更新。請確認兩隻腳本放在同一資料夾。"
@@ -270,7 +312,9 @@ function Save-Settings($settings) {
 # ------------------------------------------------------------------
 $script:SelectedDate = Get-Date
 $script:CurrentMonthEvents = Load-MonthEvents $script:SelectedDate
+$script:CurrentMonthDayColors = Load-DayColors $script:SelectedDate
 $script:SelectedEventColor = "#4DABF7"  # default color used for newly added events
+$script:DefaultDayBgColor  = "#FFF3B0"  # picker seed when the selected day has no color yet
 
 # ------------------------------------------------------------------
 # Main dialog
@@ -302,6 +346,31 @@ $wallpaperSettingsHint.Location = New-Object System.Drawing.Point(250, 50)
 $wallpaperSettingsHint.Size = New-Object System.Drawing.Size(155, 60)
 $wallpaperSettingsHint.ForeColor = [System.Drawing.Color]::Gray
 $form.Controls.Add($wallpaperSettingsHint)
+
+# --- Per-day background color (applies to the currently selected date) ---
+$dayBgLabel = New-Object System.Windows.Forms.Label
+$dayBgLabel.Text = "此日背景色:"
+$dayBgLabel.Location = New-Object System.Drawing.Point(250, 116)
+$dayBgLabel.Size = New-Object System.Drawing.Size(150, 18)
+$form.Controls.Add($dayBgLabel)
+
+$dayBgSwatch = New-Object System.Windows.Forms.Panel
+$dayBgSwatch.Location = New-Object System.Drawing.Point(250, 137)
+$dayBgSwatch.Size = New-Object System.Drawing.Size(26, 26)
+$dayBgSwatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$form.Controls.Add($dayBgSwatch)
+
+$dayBgSetButton = New-Object System.Windows.Forms.Button
+$dayBgSetButton.Text = "設定"
+$dayBgSetButton.Location = New-Object System.Drawing.Point(282, 136)
+$dayBgSetButton.Size = New-Object System.Drawing.Size(55, 28)
+$form.Controls.Add($dayBgSetButton)
+
+$dayBgClearButton = New-Object System.Windows.Forms.Button
+$dayBgClearButton.Text = "清除"
+$dayBgClearButton.Location = New-Object System.Drawing.Point(340, 136)
+$dayBgClearButton.Size = New-Object System.Drawing.Size(55, 28)
+$form.Controls.Add($dayBgClearButton)
 
 $dateLabel = New-Object System.Windows.Forms.Label
 $dateLabel.Location = New-Object System.Drawing.Point(10, 200)
@@ -394,6 +463,19 @@ function Refresh-EventsList {
         foreach ($item in $script:CurrentMonthEvents[$dateKey]) {
             $listBox.Items.Add($item) | Out-Null
         }
+    }
+
+    Refresh-DayBgSwatch
+}
+
+# Update the "此日背景色" swatch to reflect the selected date's saved color, or a
+# neutral control color when the day has none.
+function Refresh-DayBgSwatch {
+    $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
+    if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) {
+        $dayBgSwatch.BackColor = Convert-HexToColor $script:CurrentMonthDayColors[$dateKey]
+    } else {
+        $dayBgSwatch.BackColor = [System.Drawing.SystemColors]::Control
     }
 }
 
@@ -719,6 +801,7 @@ $calendar.Add_DateSelected({
     param($sender, $e)
     $script:SelectedDate = $e.Start
     $script:CurrentMonthEvents = Load-MonthEvents $script:SelectedDate
+    $script:CurrentMonthDayColors = Load-DayColors $script:SelectedDate
     Refresh-EventsList
 })
 
@@ -783,6 +866,30 @@ $addButton.Add_Click({
     $textBox.Clear()
     Refresh-EventsList
     Invoke-WallpaperRefresh $script:SelectedDate
+})
+
+$dayBgSetButton.Add_Click({
+    $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
+    $seed = if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) { $script:CurrentMonthDayColors[$dateKey] } else { $script:DefaultDayBgColor }
+    $cd = New-Object System.Windows.Forms.ColorDialog
+    $cd.Color = Convert-HexToColor $seed
+    $cd.FullOpen = $true
+    if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $script:CurrentMonthDayColors[$dateKey] = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+        Save-DayColors $script:SelectedDate $script:CurrentMonthDayColors
+        Refresh-DayBgSwatch
+        Invoke-WallpaperRefresh $script:SelectedDate
+    }
+})
+
+$dayBgClearButton.Add_Click({
+    $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
+    if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) {
+        $script:CurrentMonthDayColors.Remove($dateKey)
+        Save-DayColors $script:SelectedDate $script:CurrentMonthDayColors
+        Refresh-DayBgSwatch
+        Invoke-WallpaperRefresh $script:SelectedDate
+    }
 })
 
 Refresh-EventsList
