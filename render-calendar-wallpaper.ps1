@@ -222,6 +222,161 @@ function Test-HexColor([string]$hex) {
 }
 
 # ------------------------------------------------------------------
+# Fixed (recurring) schedules - an INDEPENDENT list stored in a single
+# data\fixed-schedules.json (NOT one file per month, unlike events). Each entry
+# recurs monthly / weekly / yearly, carries its own text color + an optional
+# background color (drawn just behind its text line), and an optional holiday
+# adjustment that shifts an occurrence off a holiday to the nearest workday
+# (backward = earlier, forward = later).
+# NOTE: Get-FixedSchedulesFilePath / Normalize-FixedSchedule / Load-FixedSchedules
+# are DUPLICATED in edit-calendar-settings.ps1 (which also has the edit-only
+# Save-FixedSchedules); keep both copies (schema, defaults, clamping) in sync, like
+# the event/settings helpers. The holiday resolver + occurrence builder below are
+# render-only (adjustment only happens at render time), like Load-Holidays.
+# ------------------------------------------------------------------
+function Get-FixedSchedulesFilePath {
+    return (Join-Path $DataFolder "fixed-schedules.json")
+}
+
+# Coerce a raw parsed entry into a valid fixed-schedule object, or $null to skip it
+# (missing/blank text). Clamps day/month to legal ranges and falls back to defaults for
+# any missing/invalid field. bgColor is optional: '' means "no background".
+function Normalize-FixedSchedule($item) {
+    if ($null -eq $item) { return $null }
+    if (-not ($item.PSObject.Properties.Name -contains 'text')) { return $null }
+    $text = [string]$item.text
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+
+    $n = 0
+    $color = '#4DABF7'
+    if (($item.PSObject.Properties.Name -contains 'color') -and (Test-HexColor ([string]$item.color))) { $color = [string]$item.color }
+    $bgColor = ''
+    if (($item.PSObject.Properties.Name -contains 'bgColor') -and (Test-HexColor ([string]$item.bgColor))) { $bgColor = [string]$item.bgColor }
+
+    $freq = 'monthly'
+    if ($item.PSObject.Properties.Name -contains 'freq') {
+        $f = [string]$item.freq
+        if (@('monthly','weekly','yearly') -contains $f) { $freq = $f }
+    }
+
+    $md = 1
+    if (($item.PSObject.Properties.Name -contains 'monthDay') -and [int]::TryParse([string]$item.monthDay, [ref]$n)) { $md = $n }
+    if ($md -lt 1) { $md = 1 } elseif ($md -gt 31) { $md = 31 }
+
+    $wd = 1
+    if (($item.PSObject.Properties.Name -contains 'weekDay') -and [int]::TryParse([string]$item.weekDay, [ref]$n)) { $wd = $n }
+    if ($wd -lt 0) { $wd = 0 } elseif ($wd -gt 6) { $wd = 6 }
+
+    $mo = 1
+    if (($item.PSObject.Properties.Name -contains 'month') -and [int]::TryParse([string]$item.month, [ref]$n)) { $mo = $n }
+    if ($mo -lt 1) { $mo = 1 } elseif ($mo -gt 12) { $mo = 12 }
+
+    $adj = 'none'
+    if ($item.PSObject.Properties.Name -contains 'holidayAdjust') {
+        $a = [string]$item.holidayAdjust
+        if (@('none','backward','forward') -contains $a) { $adj = $a }
+    }
+
+    return [PSCustomObject]@{
+        text = $text; color = $color; bgColor = $bgColor
+        freq = $freq; monthDay = $md; weekDay = $wd; month = $mo; holidayAdjust = $adj
+    }
+}
+
+function Load-FixedSchedules {
+    $path = Get-FixedSchedulesFilePath
+    if (-not (Test-Path $path)) { return @() }
+    try {
+        $json = Get-Content -Path $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return @() }
+        $arr = $json | ConvertFrom-Json
+        $result = @()
+        foreach ($raw in @($arr)) {
+            $normalized = Normalize-FixedSchedule $raw
+            if ($null -ne $normalized) { $result += $normalized }
+        }
+        return $result
+    } catch {
+        Write-Warning "Failed to read $path, treating fixed schedules as empty. Error: $_"
+        return @()
+    }
+}
+
+# Holiday lookup for the fixed-schedule adjustment. Memoizes Load-Holidays per year so an
+# adjustment that steps across a year boundary still resolves. A date is a "holiday"
+# (non-workday) when its record says so; with no record (year file absent offline) fall back
+# to the weekend rule - matching Draw-Month so a shift lands on a day that renders as a workday.
+$script:HolidayYearCache = @{}
+function Get-HolidaysForYear([int]$year) {
+    if (-not $script:HolidayYearCache.ContainsKey($year)) {
+        $script:HolidayYearCache[$year] = Load-Holidays (Get-Date -Year $year -Month 1 -Day 1)
+    }
+    return $script:HolidayYearCache[$year]
+}
+function Test-IsHolidayDate([DateTime]$d) {
+    $map = Get-HolidaysForYear $d.Year
+    $key = "{0:yyyy-MM-dd}" -f $d
+    if ($map.ContainsKey($key)) { return [bool]$map[$key].isHoliday }
+    return ($d.DayOfWeek -eq [System.DayOfWeek]::Sunday -or $d.DayOfWeek -eq [System.DayOfWeek]::Saturday)
+}
+
+# Shift a date off a holiday to the nearest workday. 'none' leaves it as-is; 'backward'
+# steps to earlier days, 'forward' to later days. Guarded to at most 31 steps so a data
+# glitch can never loop forever.
+function Get-AdjustedDate([DateTime]$d, [string]$mode) {
+    if ($mode -ne 'backward' -and $mode -ne 'forward') { return $d }
+    $step = if ($mode -eq 'backward') { -1 } else { 1 }
+    $cur = $d
+    for ($i = 0; $i -lt 31 -and (Test-IsHolidayDate $cur); $i++) {
+        $cur = $cur.AddDays($step)
+    }
+    return $cur
+}
+
+# Build a map of yyyy-MM-dd -> list of render items ({text,color,bgColor}) for every
+# fixed-schedule occurrence between $fromMonth and $toMonth (inclusive, iterated by month).
+# The caller widens the range one month beyond the shown panels so an occurrence that a
+# holiday shift drifts across a month boundary still appears in whichever panel it lands in.
+function Build-FixedOccurrences($schedules, [DateTime]$fromMonth, [DateTime]$toMonth) {
+    $map = @{}
+    if (@($schedules).Count -eq 0) { return $map }
+    $m   = Get-Date -Year $fromMonth.Year -Month $fromMonth.Month -Day 1
+    $end = Get-Date -Year $toMonth.Year   -Month $toMonth.Month   -Day 1
+    while ($m -le $end) {
+        $daysInMonth = [DateTime]::DaysInMonth($m.Year, $m.Month)
+        foreach ($s in $schedules) {
+            $rawDates = @()
+            switch ($s.freq) {
+                'monthly' {
+                    $dom = [Math]::Min($s.monthDay, $daysInMonth)   # clamp e.g. 31 -> month end
+                    $rawDates += (Get-Date -Year $m.Year -Month $m.Month -Day $dom)
+                }
+                'yearly' {
+                    if ($s.month -eq $m.Month) {
+                        $dom = [Math]::Min($s.monthDay, $daysInMonth)
+                        $rawDates += (Get-Date -Year $m.Year -Month $m.Month -Day $dom)
+                    }
+                }
+                'weekly' {
+                    for ($d = 1; $d -le $daysInMonth; $d++) {
+                        $dt = Get-Date -Year $m.Year -Month $m.Month -Day $d
+                        if ([int]$dt.DayOfWeek -eq $s.weekDay) { $rawDates += $dt }
+                    }
+                }
+            }
+            foreach ($raw in $rawDates) {
+                $adj = Get-AdjustedDate $raw $s.holidayAdjust
+                $key = "{0:yyyy-MM-dd}" -f $adj
+                if (-not $map.ContainsKey($key)) { $map[$key] = @() }
+                $map[$key] += [PSCustomObject]@{ text = $s.text; color = $s.color; bgColor = $s.bgColor }
+            }
+        }
+        $m = $m.AddMonths(1)
+    }
+    return $map
+}
+
+# ------------------------------------------------------------------
 # Wallpaper layout settings - scale and position of the calendar on the
 # full-screen wallpaper. Stored in data/settings.json.
 # NOTE: these settings helpers are DUPLICATED in edit-calendar-settings.ps1;
@@ -467,6 +622,13 @@ $eventsNext   = Load-MonthEvents $nextDate
 $holidaysPrev = Load-Holidays $prevDate
 $holidaysNext = Load-Holidays $nextDate
 
+# Fixed (recurring) schedules apply to EVERY shown month. Build the occurrence map once
+# (keyed by full yyyy-MM-dd), widened one month beyond prev..next so a holiday-shifted
+# occurrence that drifts across a month boundary still lands in a shown panel. The same
+# map is handed to all three panels; each only looks up its own dates.
+$fixedSchedules   = Load-FixedSchedules
+$fixedOccurrences = Build-FixedOccurrences $fixedSchedules $prevDate.AddMonths(-1) $nextDate.AddMonths(1)
+
 # Per-day background colors for all three months (previous / current / next), so every
 # panel can fill its own days. Missing files yield empty tables (no fills).
 $dayColors     = Load-DayColors $Month
@@ -550,7 +712,7 @@ $today = Get-Date
 # Reads fonts, brushes, and the profile spacing constants ($titleAreaH, $barH,
 # $bodyTop, $lineH, $truncLen, $maxBodyLines) from the enclosing script scope.
 function Draw-Month {
-    param($px, $py, $pw, $ph, [DateTime]$mDate, [bool]$isFocus, [hashtable]$mEvents, [hashtable]$mHolidays, [hashtable]$mDayColors)
+    param($px, $py, $pw, $ph, [DateTime]$mDate, [bool]$isFocus, [hashtable]$mEvents, [hashtable]$mHolidays, [hashtable]$mDayColors, [hashtable]$mFixed)
 
     $firstDay = Get-Date -Year $mDate.Year -Month $mDate.Month -Day 1
     $daysInMonth = [DateTime]::DaysInMonth($firstDay.Year, $firstDay.Month)
@@ -634,11 +796,17 @@ function Draw-Month {
             $bodyLine = 1
         }
 
-        if ($mEvents.ContainsKey($dateKey) -and $mEvents[$dateKey].Count -gt 0) {
-            $dayEvents = $mEvents[$dateKey]
+        # Merge this day's fixed-schedule occurrences (drawn first, as always-there anchors
+        # like payday) with the user's own events for this date. Fixed items may carry a
+        # background color painted just behind their text line; they are never "done".
+        $fixedForDay = @()
+        if ($null -ne $mFixed -and $mFixed.ContainsKey($dateKey)) { $fixedForDay = @($mFixed[$dateKey]) }
+        $userForDay = @()
+        if ($mEvents.ContainsKey($dateKey)) { $userForDay = @($mEvents[$dateKey]) }
+        $dayEvents = @($fixedForDay) + @($userForDay)
 
-            $dayEventCount = $dayEvents.Count
-            $graphics.DrawString("$day ( $dayEventCount )", $useFont, $useBrush, ($x + 6), ($y + 3))
+        if ($dayEvents.Count -gt 0) {
+            $graphics.DrawString("$day ( $($dayEvents.Count) )", $useFont, $useBrush, ($x + 6), ($y + 3))
 
             # Keep the cell body to at most $maxBodyLines lines, reserving the holiday-name line.
             $maxLines = [Math]::Min($maxBodyLines - $bodyLine, $dayEvents.Count)
@@ -652,9 +820,21 @@ function Draw-Month {
                 $isDone = ($eventItem.PSObject.Properties.Name -contains 'done') -and [bool]$eventItem.done
                 $eventColor = if ($isDone) { $doneColor } else { Convert-HexToColor $eventItem.color }
                 $eventFont  = if ($isDone) { $fontEventDone } else { $fontEvent }
-                $eventBrush = New-Object System.Drawing.SolidBrush($eventColor)
                 $ey = $y + $bodyTop + (($i + $bodyLine) * $lineH)
-                $graphics.DrawString("• $text", $eventFont, $eventBrush, ($x + 6), $ey)
+                $label = "• $text"
+
+                # Fixed-schedule items may carry a background color drawn just behind their
+                # text line (not the whole cell). Painted before the text so the text sits on top.
+                $hasBg = ($eventItem.PSObject.Properties.Name -contains 'bgColor') -and (Test-HexColor ([string]$eventItem.bgColor))
+                if ($hasBg) {
+                    $sz = $graphics.MeasureString($label, $eventFont)
+                    $bgBrush = New-Object System.Drawing.SolidBrush((Convert-HexToColor $eventItem.bgColor))
+                    $graphics.FillRectangle($bgBrush, ($x + 6), $ey, $sz.Width, $sz.Height)
+                    $bgBrush.Dispose()
+                }
+
+                $eventBrush = New-Object System.Drawing.SolidBrush($eventColor)
+                $graphics.DrawString($label, $eventFont, $eventBrush, ($x + 6), $ey)
                 $eventBrush.Dispose()
             }
         } else {
@@ -672,7 +852,7 @@ foreach ($p in $panels) {
     } else {
         $evts = $eventsNext; $hols = $holidaysNext; $dcs = $dayColorsNext
     }
-    Draw-Month $p.x $p.y $p.w $p.h $p.date $p.isFocus $evts $hols $dcs
+    Draw-Month $p.x $p.y $p.w $p.h $p.date $p.isFocus $evts $hols $dcs $fixedOccurrences
 }
 
 $bitmap.Save($ImagePath, [System.Drawing.Imaging.ImageFormat]::Png)

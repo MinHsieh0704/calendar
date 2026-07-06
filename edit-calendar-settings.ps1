@@ -208,6 +208,103 @@ function Test-HexColor([string]$hex) {
 }
 
 # ------------------------------------------------------------------
+# Fixed (recurring) schedules - an INDEPENDENT list stored in a single
+# data\fixed-schedules.json (NOT one file per month, unlike events). Each entry
+# recurs monthly / weekly / yearly, with its own text color + optional background
+# color and an optional holiday adjustment (shift off a holiday to the nearest
+# workday, backward/forward). Get-FixedSchedulesFilePath / Normalize-FixedSchedule /
+# Load-FixedSchedules MIRROR the render script's copies (keep in sync); Save-FixedSchedules
+# is edit-side only, like Save-MonthEvents / Save-DayColors / Save-Settings.
+# ------------------------------------------------------------------
+function Get-FixedSchedulesFilePath {
+    return (Join-Path $DataFolder "fixed-schedules.json")
+}
+
+# Coerce a raw parsed entry into a valid fixed-schedule object, or $null to skip it
+# (missing/blank text). Clamps day/month to legal ranges and falls back to defaults for
+# any missing/invalid field. bgColor is optional: '' means "no background".
+function Normalize-FixedSchedule($item) {
+    if ($null -eq $item) { return $null }
+    if (-not ($item.PSObject.Properties.Name -contains 'text')) { return $null }
+    $text = [string]$item.text
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+
+    $n = 0
+    $color = '#4DABF7'
+    if (($item.PSObject.Properties.Name -contains 'color') -and (Test-HexColor ([string]$item.color))) { $color = [string]$item.color }
+    $bgColor = ''
+    if (($item.PSObject.Properties.Name -contains 'bgColor') -and (Test-HexColor ([string]$item.bgColor))) { $bgColor = [string]$item.bgColor }
+
+    $freq = 'monthly'
+    if ($item.PSObject.Properties.Name -contains 'freq') {
+        $f = [string]$item.freq
+        if (@('monthly','weekly','yearly') -contains $f) { $freq = $f }
+    }
+
+    $md = 1
+    if (($item.PSObject.Properties.Name -contains 'monthDay') -and [int]::TryParse([string]$item.monthDay, [ref]$n)) { $md = $n }
+    if ($md -lt 1) { $md = 1 } elseif ($md -gt 31) { $md = 31 }
+
+    $wd = 1
+    if (($item.PSObject.Properties.Name -contains 'weekDay') -and [int]::TryParse([string]$item.weekDay, [ref]$n)) { $wd = $n }
+    if ($wd -lt 0) { $wd = 0 } elseif ($wd -gt 6) { $wd = 6 }
+
+    $mo = 1
+    if (($item.PSObject.Properties.Name -contains 'month') -and [int]::TryParse([string]$item.month, [ref]$n)) { $mo = $n }
+    if ($mo -lt 1) { $mo = 1 } elseif ($mo -gt 12) { $mo = 12 }
+
+    $adj = 'none'
+    if ($item.PSObject.Properties.Name -contains 'holidayAdjust') {
+        $a = [string]$item.holidayAdjust
+        if (@('none','backward','forward') -contains $a) { $adj = $a }
+    }
+
+    return [PSCustomObject]@{
+        text = $text; color = $color; bgColor = $bgColor
+        freq = $freq; monthDay = $md; weekDay = $wd; month = $mo; holidayAdjust = $adj
+    }
+}
+
+function Load-FixedSchedules {
+    $path = Get-FixedSchedulesFilePath
+    if (-not (Test-Path $path)) { return @() }
+    try {
+        $json = Get-Content -Path $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return @() }
+        $arr = $json | ConvertFrom-Json
+        $result = @()
+        foreach ($raw in @($arr)) {
+            $normalized = Normalize-FixedSchedule $raw
+            if ($null -ne $normalized) { $result += $normalized }
+        }
+        return $result
+    } catch {
+        Write-Warning "Failed to read $path, treating fixed schedules as empty. Error: $_"
+        return @()
+    }
+}
+
+# Save-FixedSchedules is edit-side only (the render script never writes the list). An empty
+# list deletes the file. A single entry is wrapped in [ ] so the file is always a JSON array:
+# ConvertTo-Json emits a bare object for a one-item collection, and (with an ArrayList in) the
+# ,@(...) force-array idiom mis-serializes to a {value,Count} wrapper - so wrap explicitly.
+function Save-FixedSchedules($list) {
+    $path = Get-FixedSchedulesFilePath
+    try {
+        $arr = @($list)
+        if ($arr.Count -eq 0) {
+            if (Test-Path $path) { Remove-Item -LiteralPath $path -Force }
+            return
+        }
+        $json = $arr | ConvertTo-Json -Depth 5
+        if ($arr.Count -eq 1) { $json = "[$json]" }
+        Set-Content -Path $path -Value $json -Encoding UTF8
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("儲存固定排程失敗: $_", "錯誤") | Out-Null
+    }
+}
+
+# ------------------------------------------------------------------
 # Wallpaper layout settings - scale and position of the calendar on the
 # full-screen wallpaper. Stored in data/settings.json.
 # NOTE: Get-DefaultSettings / Normalize-Settings / Load-Settings are DUPLICATED
@@ -383,6 +480,13 @@ $dayBgClearButton.Text = "清除"
 $dayBgClearButton.Location = New-Object System.Drawing.Point(340, 136)
 $dayBgClearButton.Size = New-Object System.Drawing.Size(55, 28)
 $form.Controls.Add($dayBgClearButton)
+
+# --- Fixed (recurring) schedules: opens the independent-list manager dialog ---
+$fixedSchedButton = New-Object System.Windows.Forms.Button
+$fixedSchedButton.Text = "固定排程…"
+$fixedSchedButton.Location = New-Object System.Drawing.Point(250, 170)
+$fixedSchedButton.Size = New-Object System.Drawing.Size(150, 26)
+$form.Controls.Add($fixedSchedButton)
 
 $dateLabel = New-Object System.Windows.Forms.Label
 $dateLabel.Location = New-Object System.Drawing.Point(10, 200)
@@ -925,6 +1029,390 @@ function Show-EventEditDialog($item) {
     return $edited
 }
 
+# ------------------------------------------------------------------
+# Fixed (recurring) schedules UI
+# ------------------------------------------------------------------
+
+# One-line human-readable description of a fixed schedule, for the manager list.
+function Get-FixedScheduleDesc($s) {
+    $weekNames = @('日','一','二','三','四','五','六')
+    switch ($s.freq) {
+        'monthly' { $when = "每月 {0} 日" -f $s.monthDay }
+        'weekly'  { $when = "每週 {0}" -f $weekNames[$s.weekDay] }
+        'yearly'  { $when = "每年 {0}/{1}" -f $s.month, $s.monthDay }
+        default   { $when = "" }
+    }
+    switch ($s.holidayAdjust) {
+        'backward' { $adj = "  (遇假日往前)" }
+        'forward'  { $adj = "  (遇假日往後)" }
+        default    { $adj = "" }
+    }
+    return "$when　$($s.text)$adj"
+}
+
+# Modal dialog to edit one fixed schedule. Seeded from $item; returns a new normalized-shape
+# PSCustomObject on OK (blank text cancels, mirroring the event dialog), or $null on cancel.
+function Show-FixedScheduleEditDialog($item) {
+    $weekNames = @('日','一','二','三','四','五','六')
+    $freqCodes = @('monthly','weekly','yearly')
+    $freqNames = @('每月固定日','每週固定星期','每年固定月日')
+    $adjCodes  = @('none','backward','forward')
+    $adjNames  = @('不調整','遇假日往前到平日','遇假日往後到平日')
+
+    # Working color state, mutated by the 選色 closures below (same pattern as Add-ColorRow).
+    $st = @{ color = $item.color; bgColor = $item.bgColor }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "編輯固定排程"
+    $dlg.Size = New-Object System.Drawing.Size(400, 400)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+
+    $lblText = New-Object System.Windows.Forms.Label
+    $lblText.Text = "內容"
+    $lblText.Location = New-Object System.Drawing.Point(15, 20)
+    $lblText.Size = New-Object System.Drawing.Size(80, 24)
+    $dlg.Controls.Add($lblText)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(110, 17)
+    $txt.Size = New-Object System.Drawing.Size(255, 24)
+    $txt.Text = [string]$item.text
+    $dlg.Controls.Add($txt)
+
+    $lblFreq = New-Object System.Windows.Forms.Label
+    $lblFreq.Text = "重複方式"
+    $lblFreq.Location = New-Object System.Drawing.Point(15, 58)
+    $lblFreq.Size = New-Object System.Drawing.Size(80, 24)
+    $dlg.Controls.Add($lblFreq)
+
+    $cmbFreq = New-Object System.Windows.Forms.ComboBox
+    $cmbFreq.Location = New-Object System.Drawing.Point(110, 55)
+    $cmbFreq.Size = New-Object System.Drawing.Size(180, 24)
+    $cmbFreq.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cmbFreq.Items.AddRange($freqNames)
+    $fi = [Array]::IndexOf($freqCodes, $item.freq); if ($fi -lt 0) { $fi = 0 }
+    $cmbFreq.SelectedIndex = $fi
+    $dlg.Controls.Add($cmbFreq)
+
+    # Frequency-specific parameter controls, all stacked at y=95 and toggled by 重複方式.
+    $lblMDay = New-Object System.Windows.Forms.Label
+    $lblMDay.Text = "日 (1-31)"
+    $lblMDay.Location = New-Object System.Drawing.Point(15, 98)
+    $lblMDay.Size = New-Object System.Drawing.Size(90, 24)
+    $dlg.Controls.Add($lblMDay)
+    $numMDay = New-Object System.Windows.Forms.NumericUpDown
+    $numMDay.Location = New-Object System.Drawing.Point(110, 95)
+    $numMDay.Size = New-Object System.Drawing.Size(120, 24)
+    $numMDay.Minimum = 1; $numMDay.Maximum = 31
+    $numMDay.Value = [Math]::Max(1, [Math]::Min(31, $item.monthDay))
+    $dlg.Controls.Add($numMDay)
+
+    $lblWeek = New-Object System.Windows.Forms.Label
+    $lblWeek.Text = "星期"
+    $lblWeek.Location = New-Object System.Drawing.Point(15, 98)
+    $lblWeek.Size = New-Object System.Drawing.Size(90, 24)
+    $dlg.Controls.Add($lblWeek)
+    $cmbWeek = New-Object System.Windows.Forms.ComboBox
+    $cmbWeek.Location = New-Object System.Drawing.Point(110, 95)
+    $cmbWeek.Size = New-Object System.Drawing.Size(120, 24)
+    $cmbWeek.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cmbWeek.Items.AddRange(@($weekNames | ForEach-Object { "星期$_" }))
+    $cmbWeek.SelectedIndex = [Math]::Max(0, [Math]::Min(6, $item.weekDay))
+    $dlg.Controls.Add($cmbWeek)
+
+    $lblYMon = New-Object System.Windows.Forms.Label
+    $lblYMon.Text = "月 (1-12)"
+    $lblYMon.Location = New-Object System.Drawing.Point(15, 98)
+    $lblYMon.Size = New-Object System.Drawing.Size(90, 24)
+    $dlg.Controls.Add($lblYMon)
+    $numYMon = New-Object System.Windows.Forms.NumericUpDown
+    $numYMon.Location = New-Object System.Drawing.Point(110, 95)
+    $numYMon.Size = New-Object System.Drawing.Size(70, 24)
+    $numYMon.Minimum = 1; $numYMon.Maximum = 12
+    $numYMon.Value = [Math]::Max(1, [Math]::Min(12, $item.month))
+    $dlg.Controls.Add($numYMon)
+    $lblYDay = New-Object System.Windows.Forms.Label
+    $lblYDay.Text = "日"
+    $lblYDay.Location = New-Object System.Drawing.Point(190, 98)
+    $lblYDay.Size = New-Object System.Drawing.Size(30, 24)
+    $dlg.Controls.Add($lblYDay)
+    $numYDay = New-Object System.Windows.Forms.NumericUpDown
+    $numYDay.Location = New-Object System.Drawing.Point(225, 95)
+    $numYDay.Size = New-Object System.Drawing.Size(70, 24)
+    $numYDay.Minimum = 1; $numYDay.Maximum = 31
+    $numYDay.Value = [Math]::Max(1, [Math]::Min(31, $item.monthDay))
+    $dlg.Controls.Add($numYDay)
+
+    # Show only the controls that belong to the chosen frequency.
+    $updateFreqControls = {
+        $f = $freqCodes[$cmbFreq.SelectedIndex]
+        $isM = ($f -eq 'monthly'); $isW = ($f -eq 'weekly'); $isY = ($f -eq 'yearly')
+        $lblMDay.Visible = $isM; $numMDay.Visible = $isM
+        $lblWeek.Visible = $isW; $cmbWeek.Visible = $isW
+        $lblYMon.Visible = $isY; $numYMon.Visible = $isY; $lblYDay.Visible = $isY; $numYDay.Visible = $isY
+    }.GetNewClosure()
+    $cmbFreq.Add_SelectedIndexChanged($updateFreqControls)
+    & $updateFreqControls
+
+    $lblColor = New-Object System.Windows.Forms.Label
+    $lblColor.Text = "文字顏色"
+    $lblColor.Location = New-Object System.Drawing.Point(15, 138)
+    $lblColor.Size = New-Object System.Drawing.Size(90, 24)
+    $dlg.Controls.Add($lblColor)
+    $swColor = New-Object System.Windows.Forms.Panel
+    $swColor.Location = New-Object System.Drawing.Point(110, 135)
+    $swColor.Size = New-Object System.Drawing.Size(28, 24)
+    $swColor.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $swColor.BackColor = Convert-HexToColor $st.color
+    $dlg.Controls.Add($swColor)
+    $btnColor = New-Object System.Windows.Forms.Button
+    $btnColor.Text = "選色"
+    $btnColor.Location = New-Object System.Drawing.Point(145, 133)
+    $btnColor.Size = New-Object System.Drawing.Size(60, 28)
+    $btnColor.Add_Click({
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.Color = $swColor.BackColor
+        $cd.FullOpen = $true
+        if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $st.color = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+            $swColor.BackColor = $cd.Color
+        }
+    }.GetNewClosure())
+    $dlg.Controls.Add($btnColor)
+
+    $lblBg = New-Object System.Windows.Forms.Label
+    $lblBg.Text = "底色"
+    $lblBg.Location = New-Object System.Drawing.Point(15, 178)
+    $lblBg.Size = New-Object System.Drawing.Size(90, 24)
+    $dlg.Controls.Add($lblBg)
+    $swBg = New-Object System.Windows.Forms.Panel
+    $swBg.Location = New-Object System.Drawing.Point(110, 175)
+    $swBg.Size = New-Object System.Drawing.Size(28, 24)
+    $swBg.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $swBg.BackColor = if (Test-HexColor $st.bgColor) { Convert-HexToColor $st.bgColor } else { [System.Drawing.SystemColors]::Control }
+    $dlg.Controls.Add($swBg)
+    $btnBg = New-Object System.Windows.Forms.Button
+    $btnBg.Text = "選色"
+    $btnBg.Location = New-Object System.Drawing.Point(145, 173)
+    $btnBg.Size = New-Object System.Drawing.Size(60, 28)
+    $btnBg.Add_Click({
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.Color = if (Test-HexColor $st.bgColor) { Convert-HexToColor $st.bgColor } else { [System.Drawing.Color]::White }
+        $cd.FullOpen = $true
+        if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $st.bgColor = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+            $swBg.BackColor = $cd.Color
+        }
+    }.GetNewClosure())
+    $dlg.Controls.Add($btnBg)
+    $btnBgClear = New-Object System.Windows.Forms.Button
+    $btnBgClear.Text = "無底色"
+    $btnBgClear.Location = New-Object System.Drawing.Point(210, 173)
+    $btnBgClear.Size = New-Object System.Drawing.Size(70, 28)
+    $btnBgClear.Add_Click({
+        $st.bgColor = ''
+        $swBg.BackColor = [System.Drawing.SystemColors]::Control
+    }.GetNewClosure())
+    $dlg.Controls.Add($btnBgClear)
+
+    $lblAdj = New-Object System.Windows.Forms.Label
+    $lblAdj.Text = "遇假日"
+    $lblAdj.Location = New-Object System.Drawing.Point(15, 218)
+    $lblAdj.Size = New-Object System.Drawing.Size(90, 24)
+    $dlg.Controls.Add($lblAdj)
+    $cmbAdj = New-Object System.Windows.Forms.ComboBox
+    $cmbAdj.Location = New-Object System.Drawing.Point(110, 215)
+    $cmbAdj.Size = New-Object System.Drawing.Size(255, 24)
+    $cmbAdj.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cmbAdj.Items.AddRange($adjNames)
+    $ai = [Array]::IndexOf($adjCodes, $item.holidayAdjust); if ($ai -lt 0) { $ai = 0 }
+    $cmbAdj.SelectedIndex = $ai
+    $dlg.Controls.Add($cmbAdj)
+
+    $adjHint = New-Object System.Windows.Forms.Label
+    $adjHint.Text = "「平日」為非假日(含補班日);跨月調整會顯示在落點當月。"
+    $adjHint.Location = New-Object System.Drawing.Point(15, 245)
+    $adjHint.Size = New-Object System.Drawing.Size(350, 34)
+    $adjHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($adjHint)
+
+    $okButton = New-Object System.Windows.Forms.Button
+    $okButton.Text = "確定"
+    $okButton.Location = New-Object System.Drawing.Point(95, 300)
+    $okButton.Size = New-Object System.Drawing.Size(90, 32)
+    $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($okButton)
+
+    $cancelButton = New-Object System.Windows.Forms.Button
+    $cancelButton.Text = "取消"
+    $cancelButton.Location = New-Object System.Drawing.Point(205, 300)
+    $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
+    $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($cancelButton)
+
+    $dlg.AcceptButton = $okButton
+    $dlg.CancelButton = $cancelButton
+
+    $result = $dlg.ShowDialog()
+    $edited = $null
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and `
+        -not [string]::IsNullOrWhiteSpace($txt.Text)) {
+        $freq = $freqCodes[$cmbFreq.SelectedIndex]
+        # monthDay comes from whichever day control the chosen frequency shows.
+        $md = if ($freq -eq 'yearly') { [int]$numYDay.Value } else { [int]$numMDay.Value }
+        $edited = [PSCustomObject]@{
+            text          = $txt.Text
+            color         = $st.color
+            bgColor       = $st.bgColor
+            freq          = $freq
+            monthDay      = $md
+            weekDay       = $cmbWeek.SelectedIndex
+            month         = [int]$numYMon.Value
+            holidayAdjust = $adjCodes[$cmbAdj.SelectedIndex]
+        }
+    }
+    $dlg.Dispose()
+    return $edited
+}
+
+# Repopulate the manager list from the working set. Uses script-scoped state so the button
+# handlers (which run outside this function's scope) can see it, like the main form's controls.
+function Refresh-FixedList {
+    $script:FixedList.Items.Clear()
+    foreach ($s in $script:FixedWork) { $script:FixedList.Items.Add($s) | Out-Null }
+}
+
+function Add-FixedSchedule {
+    $default = [PSCustomObject]@{ text=''; color='#4DABF7'; bgColor=''; freq='monthly'; monthDay=1; weekDay=1; month=1; holidayAdjust='none' }
+    $edited = Show-FixedScheduleEditDialog $default
+    if ($null -ne $edited) {
+        $script:FixedWork.Add($edited) | Out-Null
+        Save-FixedSchedules $script:FixedWork
+        $script:FixedChanged = $true
+        Refresh-FixedList
+    }
+}
+
+function Edit-SelectedFixed {
+    if ($script:FixedList.SelectedIndex -lt 0) {
+        [System.Windows.Forms.MessageBox]::Show("請先選取要編輯的排程。", "提示") | Out-Null; return
+    }
+    $idx = $script:FixedList.SelectedIndex
+    $edited = Show-FixedScheduleEditDialog $script:FixedWork[$idx]
+    if ($null -ne $edited) {
+        $script:FixedWork[$idx] = $edited
+        Save-FixedSchedules $script:FixedWork
+        $script:FixedChanged = $true
+        Refresh-FixedList
+    }
+}
+
+function Delete-SelectedFixed {
+    if ($script:FixedList.SelectedIndex -lt 0) {
+        [System.Windows.Forms.MessageBox]::Show("請先選取要刪除的排程。", "提示") | Out-Null; return
+    }
+    $script:FixedWork.RemoveAt($script:FixedList.SelectedIndex)
+    Save-FixedSchedules $script:FixedWork
+    $script:FixedChanged = $true
+    Refresh-FixedList
+}
+
+# Manager dialog for the independent fixed-schedule list. Returns $true if the list changed
+# (so the caller can refresh the wallpaper). Saves on every add/edit/delete.
+function Show-FixedSchedulesDialog {
+    $script:FixedWork = [System.Collections.ArrayList]@(Load-FixedSchedules)
+    $script:FixedChanged = $false
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "固定排程"
+    $dlg.Size = New-Object System.Drawing.Size(470, 420)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = "獨立於一般行程的週期性排程,會顯示在每個月的對應日期。"
+    $lblHint.Location = New-Object System.Drawing.Point(12, 10)
+    $lblHint.Size = New-Object System.Drawing.Size(440, 24)
+    $lblHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($lblHint)
+
+    $script:FixedList = New-Object System.Windows.Forms.ListBox
+    $script:FixedList.Location = New-Object System.Drawing.Point(12, 40)
+    $script:FixedList.Size = New-Object System.Drawing.Size(440, 258)
+    $script:FixedList.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+    $script:FixedList.ItemHeight = 24
+    $dlg.Controls.Add($script:FixedList)
+
+    # Owner-draw: text-color swatch, an optional background-color swatch, then the description.
+    $script:FixedList.Add_DrawItem({
+        param($sender, $e)
+        if ($e.Index -lt 0) { return }
+        $item = $script:FixedList.Items[$e.Index]
+        $e.DrawBackground()
+
+        $sw = New-Object System.Drawing.SolidBrush((Convert-HexToColor $item.color))
+        $r = New-Object System.Drawing.Rectangle(($e.Bounds.X + 4), ($e.Bounds.Y + 5), 14, 14)
+        $e.Graphics.FillRectangle($sw, $r)
+        $e.Graphics.DrawRectangle([System.Drawing.Pens]::Gray, $r)
+        $sw.Dispose()
+
+        if (Test-HexColor ([string]$item.bgColor)) {
+            $sw2 = New-Object System.Drawing.SolidBrush((Convert-HexToColor $item.bgColor))
+            $r2 = New-Object System.Drawing.Rectangle(($e.Bounds.X + 22), ($e.Bounds.Y + 5), 14, 14)
+            $e.Graphics.FillRectangle($sw2, $r2)
+            $e.Graphics.DrawRectangle([System.Drawing.Pens]::Gray, $r2)
+            $sw2.Dispose()
+        }
+
+        $isSelected = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -eq [System.Windows.Forms.DrawItemState]::Selected)
+        $textBrush = if ($isSelected) { [System.Drawing.SystemBrushes]::HighlightText } else { [System.Drawing.SystemBrushes]::ControlText }
+        $e.Graphics.DrawString((Get-FixedScheduleDesc $item), $e.Font, $textBrush, ($e.Bounds.X + 44), ($e.Bounds.Y + 3))
+        $e.DrawFocusRectangle()
+    })
+    $script:FixedList.Add_DoubleClick({ Edit-SelectedFixed })
+
+    $btnAdd = New-Object System.Windows.Forms.Button
+    $btnAdd.Text = "新增"
+    $btnAdd.Location = New-Object System.Drawing.Point(12, 310)
+    $btnAdd.Size = New-Object System.Drawing.Size(90, 32)
+    $btnAdd.Add_Click({ Add-FixedSchedule })
+    $dlg.Controls.Add($btnAdd)
+
+    $btnEdit = New-Object System.Windows.Forms.Button
+    $btnEdit.Text = "編輯"
+    $btnEdit.Location = New-Object System.Drawing.Point(110, 310)
+    $btnEdit.Size = New-Object System.Drawing.Size(90, 32)
+    $btnEdit.Add_Click({ Edit-SelectedFixed })
+    $dlg.Controls.Add($btnEdit)
+
+    $btnDel = New-Object System.Windows.Forms.Button
+    $btnDel.Text = "刪除"
+    $btnDel.Location = New-Object System.Drawing.Point(208, 310)
+    $btnDel.Size = New-Object System.Drawing.Size(90, 32)
+    $btnDel.Add_Click({ Delete-SelectedFixed })
+    $dlg.Controls.Add($btnDel)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = "關閉"
+    $btnClose.Location = New-Object System.Drawing.Point(362, 310)
+    $btnClose.Size = New-Object System.Drawing.Size(90, 32)
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnClose)
+
+    $dlg.AcceptButton = $btnClose
+    Refresh-FixedList
+    $dlg.ShowDialog() | Out-Null
+    $dlg.Dispose()
+    return $script:FixedChanged
+}
+
 $calendar.Add_DateSelected({
     param($sender, $e)
     $script:SelectedDate = $e.Start
@@ -937,6 +1425,14 @@ $wallpaperSettingsButton.Add_Click({
     # Settings affect the current wallpaper regardless of the selected date, so
     # refresh against today (Invoke-WallpaperRefresh only renders the real month).
     if (Show-WallpaperSettingsDialog) {
+        Invoke-WallpaperRefresh (Get-Date)
+    }
+})
+
+$fixedSchedButton.Add_Click({
+    # Fixed schedules are global (not tied to the selected date), so refresh against
+    # today (Invoke-WallpaperRefresh only renders the real month anyway).
+    if (Show-FixedSchedulesDialog) {
         Invoke-WallpaperRefresh (Get-Date)
     }
 })
