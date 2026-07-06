@@ -199,26 +199,36 @@ function Load-Holidays([DateTime]$date) {
     }
 }
 
-# Convert a "#RRGGBB" hex string into a System.Drawing.Color. Falls back to
-# DeepSkyBlue if the string is missing or malformed.
+# Convert a "#RRGGBB" or "#AARRGGBB" hex string into a System.Drawing.Color. A
+# 6-digit string is fully opaque (alpha 255); an 8-digit string carries its own
+# alpha as the leading AA (matching .NET's ARGB ordering). Falls back to DeepSkyBlue
+# if the string is missing or malformed.
 function Convert-HexToColor([string]$hex) {
     if ([string]::IsNullOrWhiteSpace($hex)) { return [System.Drawing.Color]::DeepSkyBlue }
     $clean = $hex.TrimStart('#')
-    if ($clean.Length -ne 6) { return [System.Drawing.Color]::DeepSkyBlue }
     try {
-        $r = [Convert]::ToInt32($clean.Substring(0,2), 16)
-        $g = [Convert]::ToInt32($clean.Substring(2,2), 16)
-        $b = [Convert]::ToInt32($clean.Substring(4,2), 16)
-        return [System.Drawing.Color]::FromArgb($r, $g, $b)
+        if ($clean.Length -eq 8) {
+            $a = [Convert]::ToInt32($clean.Substring(0,2), 16)
+            $r = [Convert]::ToInt32($clean.Substring(2,2), 16)
+            $g = [Convert]::ToInt32($clean.Substring(4,2), 16)
+            $b = [Convert]::ToInt32($clean.Substring(6,2), 16)
+            return [System.Drawing.Color]::FromArgb($a, $r, $g, $b)
+        } elseif ($clean.Length -eq 6) {
+            $r = [Convert]::ToInt32($clean.Substring(0,2), 16)
+            $g = [Convert]::ToInt32($clean.Substring(2,2), 16)
+            $b = [Convert]::ToInt32($clean.Substring(4,2), 16)
+            return [System.Drawing.Color]::FromArgb($r, $g, $b)
+        }
+        return [System.Drawing.Color]::DeepSkyBlue
     } catch {
         return [System.Drawing.Color]::DeepSkyBlue
     }
 }
 
-# True only for a well-formed "#RRGGBB" hex color string.
+# True only for a well-formed "#RRGGBB" or "#AARRGGBB" hex color string.
 function Test-HexColor([string]$hex) {
     if ([string]::IsNullOrWhiteSpace($hex)) { return $false }
-    return ($hex -match '^#[0-9A-Fa-f]{6}$')
+    return ($hex -match '^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$')
 }
 
 # ------------------------------------------------------------------
@@ -392,8 +402,10 @@ function Get-DefaultSettings {
         offsetY         = 0        # pixels, added after anchoring
         backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
         textColor       = '#FFFFFF'     # month/year title + day numbers
-        focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
-        holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
+        focusColor      = '#FF4500'     # today's day number (opaque); highlight bar reuses this color at focusBarOpacity
+        focusBarOpacity = 100           # 0-100; opacity % of today's highlight bar (100 = opaque)
+        holidayColor    = '#E53935'     # holidays/weekends: day number + name label (opaque); highlight bar reuses this at holidayBarOpacity
+        holidayBarOpacity = 100         # 0-100; opacity % of the holiday/weekend highlight bar (100 = opaque)
         doneColor       = '#9E9E9E'     # completed (done=true) events are drawn in this color instead of their own
         layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see the layout block)
     }
@@ -442,6 +454,17 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'holidayColor') -and (Test-HexColor ([string]$raw.holidayColor))) {
         $hc = [string]$raw.holidayColor
     }
+    # Highlight-bar opacities (0-100 %); the bar reuses focus/holiday color at this alpha.
+    $fbo = $d.focusBarOpacity
+    if (($raw.PSObject.Properties.Name -contains 'focusBarOpacity') -and `
+        [int]::TryParse([string]$raw.focusBarOpacity, [ref]$n)) { $fbo = $n }
+    if ($fbo -lt 0)   { $fbo = 0 }
+    if ($fbo -gt 100) { $fbo = 100 }
+    $hbo = $d.holidayBarOpacity
+    if (($raw.PSObject.Properties.Name -contains 'holidayBarOpacity') -and `
+        [int]::TryParse([string]$raw.holidayBarOpacity, [ref]$n)) { $hbo = $n }
+    if ($hbo -lt 0)   { $hbo = 0 }
+    if ($hbo -gt 100) { $hbo = 100 }
     $doc = $d.doneColor
     if (($raw.PSObject.Properties.Name -contains 'doneColor') -and (Test-HexColor ([string]$raw.doneColor))) {
         $doc = [string]$raw.doneColor
@@ -461,7 +484,9 @@ function Normalize-Settings($raw) {
         backgroundColor = $bg
         textColor       = $tc
         focusColor      = $fc
+        focusBarOpacity = $fbo
         holidayColor    = $hc
+        holidayBarOpacity = $hbo
         doneColor       = $doc
         layoutMode      = $lm
     }
@@ -570,23 +595,26 @@ $brushGray  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings
 $textColorObj = Convert-HexToColor $settings.textColor
 $brushDim = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(130, $textColorObj.R, $textColorObj.G, $textColorObj.B))
 
-# Today's focus color: drawn opaque for the day number, and reused at reduced
-# alpha (80/255) for the highlight bar behind it - so the default #FF4500
-# reproduces the original OrangeRed look.
+# Today's focus color: drawn opaque for the day number, and reused for the highlight
+# bar behind it at the configurable focusBarOpacity (0-100 %; 100 = opaque). The alpha
+# is applied via GDI+'s default SourceOver compositing, so a lowered value lets the
+# per-day background / photo show through the bar.
 $focusColor = Convert-HexToColor $settings.focusColor
 $brushToday = New-Object System.Drawing.SolidBrush($focusColor)
 
 $gridColor = [System.Drawing.Color]::FromArgb(60,60,60)
 $penGrid = New-Object System.Drawing.Pen($gridColor, 1)
 
-$todayHighlightColor = [System.Drawing.Color]::FromArgb(255, $focusColor.R, $focusColor.G, $focusColor.B)
+$focusBarAlpha = [int][math]::Round($settings.focusBarOpacity / 100 * 255)
+$todayHighlightColor = [System.Drawing.Color]::FromArgb($focusBarAlpha, $focusColor.R, $focusColor.G, $focusColor.B)
 $brushTodayHighlight = New-Object System.Drawing.SolidBrush($todayHighlightColor)
 
 # Holiday focus color: the day number + name label are drawn opaque; the highlight bar
-# behind the number reuses it at reduced alpha (80/255), mirroring the today treatment.
+# behind the number reuses it at the configurable holidayBarOpacity, mirroring today.
 $holidayColor = Convert-HexToColor $settings.holidayColor
 $brushHoliday = New-Object System.Drawing.SolidBrush($holidayColor)
-$holidayHighlightColor = [System.Drawing.Color]::FromArgb(255, $holidayColor.R, $holidayColor.G, $holidayColor.B)
+$holidayBarAlpha = [int][math]::Round($settings.holidayBarOpacity / 100 * 255)
+$holidayHighlightColor = [System.Drawing.Color]::FromArgb($holidayBarAlpha, $holidayColor.R, $holidayColor.G, $holidayColor.B)
 $brushHolidayHighlight = New-Object System.Drawing.SolidBrush($holidayHighlightColor)
 
 # Done color: completed events (done=true) are drawn in this color instead of their

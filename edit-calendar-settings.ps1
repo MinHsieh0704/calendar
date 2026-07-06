@@ -185,26 +185,52 @@ function Invoke-WallpaperRefresh([DateTime]$date) {
     }
 }
 
-# Convert a "#RRGGBB" hex string into a System.Drawing.Color. Falls back to
-# DeepSkyBlue if the string is missing or malformed.
+# Convert a "#RRGGBB" or "#AARRGGBB" hex string into a System.Drawing.Color. A
+# 6-digit string is fully opaque (alpha 255); an 8-digit string carries its own
+# alpha as the leading AA (matching .NET's ARGB ordering). Falls back to DeepSkyBlue
+# if the string is missing or malformed.
 function Convert-HexToColor([string]$hex) {
     if ([string]::IsNullOrWhiteSpace($hex)) { return [System.Drawing.Color]::DeepSkyBlue }
     $clean = $hex.TrimStart('#')
-    if ($clean.Length -ne 6) { return [System.Drawing.Color]::DeepSkyBlue }
     try {
-        $r = [Convert]::ToInt32($clean.Substring(0,2), 16)
-        $g = [Convert]::ToInt32($clean.Substring(2,2), 16)
-        $b = [Convert]::ToInt32($clean.Substring(4,2), 16)
-        return [System.Drawing.Color]::FromArgb($r, $g, $b)
+        if ($clean.Length -eq 8) {
+            $a = [Convert]::ToInt32($clean.Substring(0,2), 16)
+            $r = [Convert]::ToInt32($clean.Substring(2,2), 16)
+            $g = [Convert]::ToInt32($clean.Substring(4,2), 16)
+            $b = [Convert]::ToInt32($clean.Substring(6,2), 16)
+            return [System.Drawing.Color]::FromArgb($a, $r, $g, $b)
+        } elseif ($clean.Length -eq 6) {
+            $r = [Convert]::ToInt32($clean.Substring(0,2), 16)
+            $g = [Convert]::ToInt32($clean.Substring(2,2), 16)
+            $b = [Convert]::ToInt32($clean.Substring(4,2), 16)
+            return [System.Drawing.Color]::FromArgb($r, $g, $b)
+        }
+        return [System.Drawing.Color]::DeepSkyBlue
     } catch {
         return [System.Drawing.Color]::DeepSkyBlue
     }
 }
 
-# True only for a well-formed "#RRGGBB" hex color string.
+# True only for a well-formed "#RRGGBB" or "#AARRGGBB" hex color string.
 function Test-HexColor([string]$hex) {
     if ([string]::IsNullOrWhiteSpace($hex)) { return $false }
-    return ($hex -match '^#[0-9A-Fa-f]{6}$')
+    return ($hex -match '^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$')
+}
+
+# Opacity helpers for the alpha-capable pickers (per-day background + fixed-schedule
+# background). Alpha rides as the AA of an #AARRGGBB hex while the UI works in 0-100 %.
+# These are edit-only: the render script just reads the combined hex via Convert-HexToColor.
+function Get-HexOpacityPercent([string]$hex) {
+    $clean = ([string]$hex).TrimStart('#')
+    if ($clean.Length -eq 8) {
+        try { return [int][math]::Round([Convert]::ToInt32($clean.Substring(0,2),16) / 255 * 100) } catch { return 100 }
+    }
+    return 100   # 6-digit / empty / malformed = fully opaque
+}
+# Combine an (opaque) RGB color from the ColorDialog with a 0-100 opacity into #AARRGGBB.
+function Format-ArgbHex([System.Drawing.Color]$color, [int]$pct) {
+    $a = [int][math]::Round($pct / 100 * 255)
+    return "#{0:X2}{1:X2}{2:X2}{3:X2}" -f $a, $color.R, $color.G, $color.B
 }
 
 # ------------------------------------------------------------------
@@ -320,8 +346,10 @@ function Get-DefaultSettings {
         offsetY         = 0        # pixels, added after anchoring
         backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
         textColor       = '#FFFFFF'     # month/year title + day numbers
-        focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
-        holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
+        focusColor      = '#FF4500'     # today's day number (opaque); highlight bar reuses this color at focusBarOpacity
+        focusBarOpacity = 100           # 0-100; opacity % of today's highlight bar (100 = opaque)
+        holidayColor    = '#E53935'     # holidays/weekends: day number + name label (opaque); highlight bar reuses this at holidayBarOpacity
+        holidayBarOpacity = 100         # 0-100; opacity % of the holiday/weekend highlight bar (100 = opaque)
         doneColor       = '#9E9E9E'     # completed (done=true) events are drawn in this color instead of their own
         layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see render script)
     }
@@ -370,6 +398,17 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'holidayColor') -and (Test-HexColor ([string]$raw.holidayColor))) {
         $hc = [string]$raw.holidayColor
     }
+    # Highlight-bar opacities (0-100 %); the bar reuses focus/holiday color at this alpha.
+    $fbo = $d.focusBarOpacity
+    if (($raw.PSObject.Properties.Name -contains 'focusBarOpacity') -and `
+        [int]::TryParse([string]$raw.focusBarOpacity, [ref]$n)) { $fbo = $n }
+    if ($fbo -lt 0)   { $fbo = 0 }
+    if ($fbo -gt 100) { $fbo = 100 }
+    $hbo = $d.holidayBarOpacity
+    if (($raw.PSObject.Properties.Name -contains 'holidayBarOpacity') -and `
+        [int]::TryParse([string]$raw.holidayBarOpacity, [ref]$n)) { $hbo = $n }
+    if ($hbo -lt 0)   { $hbo = 0 }
+    if ($hbo -gt 100) { $hbo = 100 }
     $doc = $d.doneColor
     if (($raw.PSObject.Properties.Name -contains 'doneColor') -and (Test-HexColor ([string]$raw.doneColor))) {
         $doc = [string]$raw.doneColor
@@ -389,7 +428,9 @@ function Normalize-Settings($raw) {
         backgroundColor = $bg
         textColor       = $tc
         focusColor      = $fc
+        focusBarOpacity = $fbo
         holidayColor    = $hc
+        holidayBarOpacity = $hbo
         doneColor       = $doc
         layoutMode      = $lm
     }
@@ -424,6 +465,7 @@ $script:CurrentMonthEvents = Load-MonthEvents $script:SelectedDate
 $script:CurrentMonthDayColors = Load-DayColors $script:SelectedDate
 $script:SelectedEventColor = "#4DABF7"  # default color used for newly added events
 $script:DefaultDayBgColor  = "#FFF3B0"  # picker seed when the selected day has no color yet
+$script:SuppressDayBgOpacity = $false   # guards the per-day opacity ValueChanged during programmatic refresh
 
 # ------------------------------------------------------------------
 # Main dialog
@@ -452,34 +494,51 @@ $form.Controls.Add($wallpaperSettingsButton)
 $wallpaperSettingsHint = New-Object System.Windows.Forms.Label
 $wallpaperSettingsHint.Text = "設定月曆在桌布上的大小與位置"
 $wallpaperSettingsHint.Location = New-Object System.Drawing.Point(250, 50)
-$wallpaperSettingsHint.Size = New-Object System.Drawing.Size(155, 60)
+$wallpaperSettingsHint.Size = New-Object System.Drawing.Size(155, 38)
 $wallpaperSettingsHint.ForeColor = [System.Drawing.Color]::Gray
 $form.Controls.Add($wallpaperSettingsHint)
 
 # --- Per-day background color (applies to the currently selected date) ---
 $dayBgLabel = New-Object System.Windows.Forms.Label
 $dayBgLabel.Text = "此日背景色:"
-$dayBgLabel.Location = New-Object System.Drawing.Point(250, 116)
+$dayBgLabel.Location = New-Object System.Drawing.Point(250, 92)
 $dayBgLabel.Size = New-Object System.Drawing.Size(150, 18)
 $form.Controls.Add($dayBgLabel)
 
 $dayBgSwatch = New-Object System.Windows.Forms.Panel
-$dayBgSwatch.Location = New-Object System.Drawing.Point(250, 137)
+$dayBgSwatch.Location = New-Object System.Drawing.Point(250, 112)
 $dayBgSwatch.Size = New-Object System.Drawing.Size(26, 26)
 $dayBgSwatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $form.Controls.Add($dayBgSwatch)
 
 $dayBgSetButton = New-Object System.Windows.Forms.Button
 $dayBgSetButton.Text = "設定"
-$dayBgSetButton.Location = New-Object System.Drawing.Point(282, 136)
+$dayBgSetButton.Location = New-Object System.Drawing.Point(282, 111)
 $dayBgSetButton.Size = New-Object System.Drawing.Size(55, 28)
 $form.Controls.Add($dayBgSetButton)
 
 $dayBgClearButton = New-Object System.Windows.Forms.Button
 $dayBgClearButton.Text = "清除"
-$dayBgClearButton.Location = New-Object System.Drawing.Point(340, 136)
+$dayBgClearButton.Location = New-Object System.Drawing.Point(340, 111)
 $dayBgClearButton.Size = New-Object System.Drawing.Size(55, 28)
 $form.Controls.Add($dayBgClearButton)
+
+# Opacity (0-100 %) for the per-day background fill, folded into the AA of #AARRGGBB.
+# Compact "[numeric] %" layout to match the wallpaper dialog's opacity controls. Changing
+# it live-updates the selected day's saved color; the ValueChanged handler is guarded so
+# programmatic refreshes (Refresh-DayBgSwatch) don't re-save.
+$dayBgOpacity = New-Object System.Windows.Forms.NumericUpDown
+$dayBgOpacity.Location = New-Object System.Drawing.Point(250, 140)
+$dayBgOpacity.Size = New-Object System.Drawing.Size(48, 24)
+$dayBgOpacity.Minimum = 0
+$dayBgOpacity.Maximum = 100
+$dayBgOpacity.Value = 100
+$form.Controls.Add($dayBgOpacity)
+$dayBgOpacityLabel = New-Object System.Windows.Forms.Label
+$dayBgOpacityLabel.Text = "%"
+$dayBgOpacityLabel.Location = New-Object System.Drawing.Point(300, 143)
+$dayBgOpacityLabel.Size = New-Object System.Drawing.Size(20, 20)
+$form.Controls.Add($dayBgOpacityLabel)
 
 # --- Fixed (recurring) schedules: opens the independent-list manager dialog ---
 $fixedSchedButton = New-Object System.Windows.Forms.Button
@@ -597,15 +656,21 @@ function Refresh-EventsList {
     Refresh-DayBgSwatch
 }
 
-# Update the "此日背景色" swatch to reflect the selected date's saved color, or a
-# neutral control color when the day has none.
+# Update the "此日背景色" swatch + opacity control to reflect the selected date's saved
+# color, or a neutral control color when the day has none. The swatch shows the solid
+# RGB (a WinForms Panel can't render partial alpha); the opacity is shown by the numeric.
 function Refresh-DayBgSwatch {
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
+    $script:SuppressDayBgOpacity = $true
     if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) {
-        $dayBgSwatch.BackColor = Convert-HexToColor $script:CurrentMonthDayColors[$dateKey]
+        $c = Convert-HexToColor $script:CurrentMonthDayColors[$dateKey]
+        $dayBgSwatch.BackColor = [System.Drawing.Color]::FromArgb(255, $c.R, $c.G, $c.B)
+        $dayBgOpacity.Value = [Math]::Max(0, [Math]::Min(100, (Get-HexOpacityPercent $script:CurrentMonthDayColors[$dateKey])))
     } else {
         $dayBgSwatch.BackColor = [System.Drawing.SystemColors]::Control
+        # No color for this day: leave the numeric as-is so it seeds the next 設定.
     }
+    $script:SuppressDayBgOpacity = $false
 }
 
 # Modal dialog to edit the calendar's wallpaper size/position AND colors
@@ -799,9 +864,9 @@ function Show-WallpaperSettingsDialog {
     $dlg.Controls.Add($lblImgStatus)
 
     $btnPickImg = New-Object System.Windows.Forms.Button
-    $btnPickImg.Text = "選擇…"
-    $btnPickImg.Location = New-Object System.Drawing.Point(192, 324)
-    $btnPickImg.Size = New-Object System.Drawing.Size(75, 28)
+    $btnPickImg.Text = "選擇"
+    $btnPickImg.Location = New-Object System.Drawing.Point(210, 324)
+    $btnPickImg.Size = New-Object System.Drawing.Size(60, 28)
     $btnPickImg.Add_Click({
         $ofd = New-Object System.Windows.Forms.OpenFileDialog
         $ofd.Filter = "圖片檔 (*.jpg;*.jpeg;*.png;*.bmp)|*.jpg;*.jpeg;*.png;*.bmp|所有檔案 (*.*)|*.*"
@@ -815,8 +880,8 @@ function Show-WallpaperSettingsDialog {
 
     $btnClearImg = New-Object System.Windows.Forms.Button
     $btnClearImg.Text = "清除"
-    $btnClearImg.Location = New-Object System.Drawing.Point(272, 324)
-    $btnClearImg.Size = New-Object System.Drawing.Size(75, 28)
+    $btnClearImg.Location = New-Object System.Drawing.Point(275, 324)
+    $btnClearImg.Size = New-Object System.Drawing.Size(60, 28)
     $btnClearImg.Add_Click({
         $st.newImage = '__CLEAR__'
         $lblImgStatus.Text = "未設定"
@@ -834,8 +899,22 @@ function Show-WallpaperSettingsDialog {
     $textRow  = Add-ColorRow $dlg "日期/月份文字" 396 $st 'text'
     $focusRow = Add-ColorRow $dlg "當日焦點顏色" 430 $st 'focus'
 
+    # Opacity of today's highlight bar (the "底色" behind the day number). The number
+    # itself stays opaque; only the bar reuses focusColor at this 0-100 % alpha.
+    $numFocusOp = New-Object System.Windows.Forms.NumericUpDown
+    $numFocusOp.Location = New-Object System.Drawing.Point(275, 430)
+    $numFocusOp.Size = New-Object System.Drawing.Size(48, 24)
+    $numFocusOp.Minimum = 0; $numFocusOp.Maximum = 100
+    $numFocusOp.Value = [Math]::Max(0, [Math]::Min(100, $current.focusBarOpacity))
+    $dlg.Controls.Add($numFocusOp)
+    $lblFocusOp = New-Object System.Windows.Forms.Label
+    $lblFocusOp.Text = "%"
+    $lblFocusOp.Location = New-Object System.Drawing.Point(323, 433)
+    $lblFocusOp.Size = New-Object System.Drawing.Size(42, 24)
+    $dlg.Controls.Add($lblFocusOp)
+
     $focusHint = New-Object System.Windows.Forms.Label
-    $focusHint.Text = "當日焦點色用於當天日期文字,並以半透明作為當天底色。"
+    $focusHint.Text = "當日焦點色用於當天日期文字;當天底色為同色,不透明度以右側 % 欄位調整。"
     $focusHint.Location = New-Object System.Drawing.Point(15, 464)
     $focusHint.Size = New-Object System.Drawing.Size(350, 34)
     $focusHint.ForeColor = [System.Drawing.Color]::Gray
@@ -843,8 +922,20 @@ function Show-WallpaperSettingsDialog {
 
     $holidayRow = Add-ColorRow $dlg "假日焦點顏色" 502 $st 'holiday'
 
+    $numHolidayOp = New-Object System.Windows.Forms.NumericUpDown
+    $numHolidayOp.Location = New-Object System.Drawing.Point(275, 502)
+    $numHolidayOp.Size = New-Object System.Drawing.Size(48, 24)
+    $numHolidayOp.Minimum = 0; $numHolidayOp.Maximum = 100
+    $numHolidayOp.Value = [Math]::Max(0, [Math]::Min(100, $current.holidayBarOpacity))
+    $dlg.Controls.Add($numHolidayOp)
+    $lblHolidayOp = New-Object System.Windows.Forms.Label
+    $lblHolidayOp.Text = "%"
+    $lblHolidayOp.Location = New-Object System.Drawing.Point(323, 505)
+    $lblHolidayOp.Size = New-Object System.Drawing.Size(42, 24)
+    $dlg.Controls.Add($lblHolidayOp)
+
     $holidayHint = New-Object System.Windows.Forms.Label
-    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期、節日名稱與半透明底色。"
+    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期與節日名稱;底色為同色,不透明度以右側 % 欄位調整。"
     $holidayHint.Location = New-Object System.Drawing.Point(15, 536)
     $holidayHint.Size = New-Object System.Drawing.Size(350, 34)
     $holidayHint.ForeColor = [System.Drawing.Color]::Gray
@@ -913,7 +1004,9 @@ function Show-WallpaperSettingsDialog {
             backgroundColor = $bgFinal
             textColor       = $st.text
             focusColor      = $st.focus
+            focusBarOpacity = [int]$numFocusOp.Value
             holidayColor    = $st.holiday
+            holidayBarOpacity = [int]$numHolidayOp.Value
             doneColor       = $st.done
             layoutMode      = ($cmbLayout.SelectedIndex + 1)
         }
@@ -1064,7 +1157,7 @@ function Show-FixedScheduleEditDialog($item) {
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "編輯固定排程"
-    $dlg.Size = New-Object System.Drawing.Size(400, 400)
+    $dlg.Size = New-Object System.Drawing.Size(420, 400)
     $dlg.StartPosition = 'CenterParent'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -1193,8 +1286,25 @@ function Show-FixedScheduleEditDialog($item) {
     $swBg.Location = New-Object System.Drawing.Point(110, 175)
     $swBg.Size = New-Object System.Drawing.Size(28, 24)
     $swBg.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-    $swBg.BackColor = if (Test-HexColor $st.bgColor) { Convert-HexToColor $st.bgColor } else { [System.Drawing.SystemColors]::Control }
+    # Swatch shows the solid RGB only (a Panel can't render partial alpha); the numeric shows opacity.
+    $swBg.BackColor = if (Test-HexColor $st.bgColor) { $bc = Convert-HexToColor $st.bgColor; [System.Drawing.Color]::FromArgb(255, $bc.R, $bc.G, $bc.B) } else { [System.Drawing.SystemColors]::Control }
     $dlg.Controls.Add($swBg)
+
+    # Background opacity (0-100 %), folded into $st.bgColor as the AA of #AARRGGBB. Compact
+    # "[numeric] %" layout matching the wallpaper dialog. Created before the 選色 button so
+    # that button's closure can read this control's live value.
+    $numBgOp = New-Object System.Windows.Forms.NumericUpDown
+    $numBgOp.Location = New-Object System.Drawing.Point(285, 175)
+    $numBgOp.Size = New-Object System.Drawing.Size(48, 24)
+    $numBgOp.Minimum = 0; $numBgOp.Maximum = 100
+    $numBgOp.Value = [Math]::Max(0, [Math]::Min(100, (Get-HexOpacityPercent $st.bgColor)))
+    $dlg.Controls.Add($numBgOp)
+    $lblBgOp = New-Object System.Windows.Forms.Label
+    $lblBgOp.Text = "%"
+    $lblBgOp.Location = New-Object System.Drawing.Point(335, 178)
+    $lblBgOp.Size = New-Object System.Drawing.Size(20, 24)
+    $dlg.Controls.Add($lblBgOp)
+
     $btnBg = New-Object System.Windows.Forms.Button
     $btnBg.Text = "選色"
     $btnBg.Location = New-Object System.Drawing.Point(145, 173)
@@ -1204,8 +1314,8 @@ function Show-FixedScheduleEditDialog($item) {
         $cd.Color = if (Test-HexColor $st.bgColor) { Convert-HexToColor $st.bgColor } else { [System.Drawing.Color]::White }
         $cd.FullOpen = $true
         if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            $st.bgColor = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
-            $swBg.BackColor = $cd.Color
+            $st.bgColor = Format-ArgbHex $cd.Color ([int]$numBgOp.Value)
+            $swBg.BackColor = [System.Drawing.Color]::FromArgb(255, $cd.Color.R, $cd.Color.G, $cd.Color.B)
         }
     }.GetNewClosure())
     $dlg.Controls.Add($btnBg)
@@ -1218,6 +1328,14 @@ function Show-FixedScheduleEditDialog($item) {
         $swBg.BackColor = [System.Drawing.SystemColors]::Control
     }.GetNewClosure())
     $dlg.Controls.Add($btnBgClear)
+    # Re-fold the opacity into an existing bgColor when the numeric changes (value is
+    # baked on OK via $st.bgColor). No-op while there is no background color.
+    $numBgOp.Add_ValueChanged({
+        if (Test-HexColor $st.bgColor) {
+            $bc2 = Convert-HexToColor $st.bgColor
+            $st.bgColor = Format-ArgbHex $bc2 ([int]$numBgOp.Value)
+        }
+    }.GetNewClosure())
 
     $lblAdj = New-Object System.Windows.Forms.Label
     $lblAdj.Text = "遇假日"
@@ -1329,7 +1447,7 @@ function Show-FixedSchedulesDialog {
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "固定排程"
-    $dlg.Size = New-Object System.Drawing.Size(470, 420)
+    $dlg.Size = New-Object System.Drawing.Size(480, 420)
     $dlg.StartPosition = 'CenterParent'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -1527,9 +1645,22 @@ $dayBgSetButton.Add_Click({
     $cd.Color = Convert-HexToColor $seed
     $cd.FullOpen = $true
     if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $script:CurrentMonthDayColors[$dateKey] = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+        # ColorDialog only returns RGB; fold in the opacity numeric to store #AARRGGBB.
+        $script:CurrentMonthDayColors[$dateKey] = Format-ArgbHex $cd.Color ([int]$dayBgOpacity.Value)
         Save-DayColors $script:SelectedDate $script:CurrentMonthDayColors
         Refresh-DayBgSwatch
+        Invoke-WallpaperRefresh $script:SelectedDate
+    }
+})
+
+# Live-adjust the selected day's background opacity without re-picking its color.
+$dayBgOpacity.Add_ValueChanged({
+    if ($script:SuppressDayBgOpacity) { return }
+    $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
+    if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) {
+        $c = Convert-HexToColor $script:CurrentMonthDayColors[$dateKey]
+        $script:CurrentMonthDayColors[$dateKey] = Format-ArgbHex $c ([int]$dayBgOpacity.Value)
+        Save-DayColors $script:SelectedDate $script:CurrentMonthDayColors
         Invoke-WallpaperRefresh $script:SelectedDate
     }
 })
