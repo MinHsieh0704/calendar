@@ -93,20 +93,25 @@ function Get-MonthFilePath([DateTime]$date) {
     return (Join-Path $DataFolder $fileName)
 }
 
-# Normalize a raw event entry (either a legacy plain string, or a {text,color} object)
-# into a consistent PSCustomObject with text and color (hex string) properties.
+# Normalize a raw event entry (either a legacy plain string, or a {text,color,done}
+# object) into a consistent PSCustomObject with text, color (hex string) and done
+# (bool) properties. Legacy entries without 'done' default to not-done.
 function Normalize-EventItem($item) {
     if ($item -is [string]) {
-        return [PSCustomObject]@{ text = $item; color = "#00BFFF" }
+        return [PSCustomObject]@{ text = $item; color = "#00BFFF"; done = $false }
     }
     if ($item.PSObject.Properties.Name -contains 'text') {
         $color = "#00BFFF"
         if ($item.PSObject.Properties.Name -contains 'color' -and $item.color) {
             $color = $item.color
         }
-        return [PSCustomObject]@{ text = [string]$item.text; color = $color }
+        $done = $false
+        if ($item.PSObject.Properties.Name -contains 'done') {
+            $done = [bool]$item.done
+        }
+        return [PSCustomObject]@{ text = [string]$item.text; color = $color; done = $done }
     }
-    return [PSCustomObject]@{ text = [string]$item; color = "#00BFFF" }
+    return [PSCustomObject]@{ text = [string]$item; color = "#00BFFF"; done = $false }
 }
 
 function Load-MonthEvents([DateTime]$date) {
@@ -234,6 +239,7 @@ function Get-DefaultSettings {
         textColor       = '#FFFFFF'     # month/year title + day numbers
         focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
         holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
+        doneColor       = '#9E9E9E'     # completed (done=true) events are drawn in this color instead of their own
         layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see the layout block)
     }
 }
@@ -281,6 +287,10 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'holidayColor') -and (Test-HexColor ([string]$raw.holidayColor))) {
         $hc = [string]$raw.holidayColor
     }
+    $doc = $d.doneColor
+    if (($raw.PSObject.Properties.Name -contains 'doneColor') -and (Test-HexColor ([string]$raw.doneColor))) {
+        $doc = [string]$raw.doneColor
+    }
 
     # layoutMode is an integer 1-4; anything out of range falls back to the default.
     $lm = $d.layoutMode
@@ -297,6 +307,7 @@ function Normalize-Settings($raw) {
         textColor       = $tc
         focusColor      = $fc
         holidayColor    = $hc
+        doneColor       = $doc
         layoutMode      = $lm
     }
 }
@@ -423,6 +434,10 @@ $brushHoliday = New-Object System.Drawing.SolidBrush($holidayColor)
 $holidayHighlightColor = [System.Drawing.Color]::FromArgb(255, $holidayColor.R, $holidayColor.G, $holidayColor.B)
 $brushHolidayHighlight = New-Object System.Drawing.SolidBrush($holidayHighlightColor)
 
+# Done color: completed events (done=true) are drawn in this color instead of their
+# own per-event color, so finished items read as visually "greyed out" (default gray).
+$doneColor = Convert-HexToColor $settings.doneColor
+
 # The calendar is laid out against a "native" canvas the size of the full
 # screen in LOGICAL pixels (this reproduces the original full-screen positioning).
 # The world transform applied below scales/positions the whole thing per the saved
@@ -466,6 +481,8 @@ $fontDayHoliday = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [Syst
 # Event text at 1.5x the original size for readability (holiday names share it);
 # $lineH grows to match. Fewer chars fit per line, so $truncLen shrinks.
 $fontEvent      = New-Object System.Drawing.Font("Microsoft JhengHei", 13)
+# Struck-through variant used for completed (done=true) events, matching the list.
+$fontEventDone  = New-Object System.Drawing.Font("Microsoft JhengHei", 13, [System.Drawing.FontStyle]::Strikeout)
 # Half-height cells are tighter vertically, so cap events at 2 body lines.
 $titleAreaH = 52; $headerAreaH = 30; $barH = 26; $bodyTop = 29; $lineH = 26
 $truncLen = 7; $maxBodyLines = 2
@@ -629,10 +646,15 @@ function Draw-Month {
                 $eventItem = $dayEvents[$i]
                 $text = [string]$eventItem.text
                 if ($text.Length -gt $truncLen) { $text = $text.Substring(0, $truncLen) + "…" }
-                $eventColor = Convert-HexToColor $eventItem.color
+                # Completed events use the configurable done color (default gray) and a
+                # struck-through font so they read as finished; open events keep their
+                # own per-event color and the normal font.
+                $isDone = ($eventItem.PSObject.Properties.Name -contains 'done') -and [bool]$eventItem.done
+                $eventColor = if ($isDone) { $doneColor } else { Convert-HexToColor $eventItem.color }
+                $eventFont  = if ($isDone) { $fontEventDone } else { $fontEvent }
                 $eventBrush = New-Object System.Drawing.SolidBrush($eventColor)
                 $ey = $y + $bodyTop + (($i + $bodyLine) * $lineH)
-                $graphics.DrawString("• $text", $fontEvent, $eventBrush, ($x + 6), $ey)
+                $graphics.DrawString("• $text", $eventFont, $eventBrush, ($x + 6), $ey)
                 $eventBrush.Dispose()
             }
         } else {

@@ -78,20 +78,25 @@ function Get-MonthFilePath([DateTime]$date) {
     return (Join-Path $DataFolder $fileName)
 }
 
-# Normalize a raw event entry (either a legacy plain string, or a {text,color} object)
-# into a consistent PSCustomObject with text and color (hex string) properties.
+# Normalize a raw event entry (either a legacy plain string, or a {text,color,done}
+# object) into a consistent PSCustomObject with text, color (hex string) and done
+# (bool) properties. Legacy entries without 'done' default to not-done.
 function Normalize-EventItem($item) {
     if ($item -is [string]) {
-        return [PSCustomObject]@{ text = $item; color = "#00BFFF" }
+        return [PSCustomObject]@{ text = $item; color = "#00BFFF"; done = $false }
     }
     if ($item.PSObject.Properties.Name -contains 'text') {
         $color = "#00BFFF"
         if ($item.PSObject.Properties.Name -contains 'color' -and $item.color) {
             $color = $item.color
         }
-        return [PSCustomObject]@{ text = [string]$item.text; color = $color }
+        $done = $false
+        if ($item.PSObject.Properties.Name -contains 'done') {
+            $done = [bool]$item.done
+        }
+        return [PSCustomObject]@{ text = [string]$item.text; color = $color; done = $done }
     }
-    return [PSCustomObject]@{ text = [string]$item; color = "#00BFFF" }
+    return [PSCustomObject]@{ text = [string]$item; color = "#00BFFF"; done = $false }
 }
 
 function Load-MonthEvents([DateTime]$date) {
@@ -220,6 +225,7 @@ function Get-DefaultSettings {
         textColor       = '#FFFFFF'     # month/year title + day numbers
         focusColor      = '#FF4500'     # today's day number; highlight bar reuses this color at reduced alpha
         holidayColor    = '#E53935'     # holidays/weekends: day number + name label + highlight bar (reduced alpha)
+        doneColor       = '#9E9E9E'     # completed (done=true) events are drawn in this color instead of their own
         layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see render script)
     }
 }
@@ -267,6 +273,10 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'holidayColor') -and (Test-HexColor ([string]$raw.holidayColor))) {
         $hc = [string]$raw.holidayColor
     }
+    $doc = $d.doneColor
+    if (($raw.PSObject.Properties.Name -contains 'doneColor') -and (Test-HexColor ([string]$raw.doneColor))) {
+        $doc = [string]$raw.doneColor
+    }
 
     # layoutMode is an integer 1-4; anything out of range falls back to the default.
     $lm = $d.layoutMode
@@ -283,6 +293,7 @@ function Normalize-Settings($raw) {
         textColor       = $tc
         focusColor      = $fc
         holidayColor    = $hc
+        doneColor       = $doc
         layoutMode      = $lm
     }
 }
@@ -407,9 +418,16 @@ $listBox.Add_DrawItem({
     $e.Graphics.DrawRectangle([System.Drawing.Pens]::Gray, $swatchRect)
     $swatchBrush.Dispose()
 
+    # Completed events are shown struck-through and (when not selected) greyed out,
+    # mirroring how the render greys them with the done color.
+    $isDone = ($item.PSObject.Properties.Name -contains 'done') -and [bool]$item.done
     $isSelected = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -eq [System.Windows.Forms.DrawItemState]::Selected)
-    $textBrush = if ($isSelected) { [System.Drawing.SystemBrushes]::HighlightText } else { [System.Drawing.SystemBrushes]::ControlText }
-    $e.Graphics.DrawString($item.text, $e.Font, $textBrush, ($e.Bounds.X + 24), ($e.Bounds.Y + 3))
+    $textBrush = if ($isSelected) { [System.Drawing.SystemBrushes]::HighlightText }
+                 elseif ($isDone)  { [System.Drawing.Brushes]::Gray }
+                 else              { [System.Drawing.SystemBrushes]::ControlText }
+    $drawFont = if ($isDone) { New-Object System.Drawing.Font($e.Font, [System.Drawing.FontStyle]::Strikeout) } else { $e.Font }
+    $e.Graphics.DrawString($item.text, $drawFont, $textBrush, ($e.Bounds.X + 24), ($e.Bounds.Y + 3))
+    if ($isDone) { $drawFont.Dispose() }
 
     $e.DrawFocusRectangle()
 })
@@ -504,6 +522,7 @@ function Show-WallpaperSettingsDialog {
         text     = $current.textColor
         focus    = $current.focusColor
         holiday  = $current.holidayColor
+        done     = $current.doneColor
         newImage = $null   # $null = leave base photo as-is; '__CLEAR__' = remove it; else a source path to copy in
     }
 
@@ -544,7 +563,7 @@ function Show-WallpaperSettingsDialog {
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "桌布設定 (尺寸/位置/顏色)"
-    $dlg.Size = New-Object System.Drawing.Size(380, 712)
+    $dlg.Size = New-Object System.Drawing.Size(380, 792)
     $dlg.StartPosition = 'CenterScreen'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -727,9 +746,18 @@ function Show-WallpaperSettingsDialog {
     $holidayHint.ForeColor = [System.Drawing.Color]::Gray
     $dlg.Controls.Add($holidayHint)
 
+    $doneRow = Add-ColorRow $dlg "已完成顏色" 574 $st 'done'
+
+    $doneHint = New-Object System.Windows.Forms.Label
+    $doneHint.Text = "勾選「已完成」的行程會改以此顏色顯示,預設為灰色。"
+    $doneHint.Location = New-Object System.Drawing.Point(15, 608)
+    $doneHint.Size = New-Object System.Drawing.Size(350, 34)
+    $doneHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($doneHint)
+
     $lblLayout = New-Object System.Windows.Forms.Label
     $lblLayout.Text = "排版方式"
-    $lblLayout.Location = New-Object System.Drawing.Point(15, 578)
+    $lblLayout.Location = New-Object System.Drawing.Point(15, 652)
     $lblLayout.Size = New-Object System.Drawing.Size(90, 24)
     $dlg.Controls.Add($lblLayout)
 
@@ -742,7 +770,7 @@ function Show-WallpaperSettingsDialog {
         "4. 田字 · 前月右上"
     )
     $cmbLayout = New-Object System.Windows.Forms.ComboBox
-    $cmbLayout.Location = New-Object System.Drawing.Point(110, 575)
+    $cmbLayout.Location = New-Object System.Drawing.Point(110, 649)
     $cmbLayout.Size = New-Object System.Drawing.Size(250, 24)
     $cmbLayout.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
     $cmbLayout.Items.AddRange($layoutNames)
@@ -753,14 +781,14 @@ function Show-WallpaperSettingsDialog {
 
     $okButton = New-Object System.Windows.Forms.Button
     $okButton.Text = "確定"
-    $okButton.Location = New-Object System.Drawing.Point(95, 620)
+    $okButton.Location = New-Object System.Drawing.Point(95, 694)
     $okButton.Size = New-Object System.Drawing.Size(90, 32)
     $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($okButton)
 
     $cancelButton = New-Object System.Windows.Forms.Button
     $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(205, 620)
+    $cancelButton.Location = New-Object System.Drawing.Point(205, 694)
     $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
     $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($cancelButton)
@@ -782,6 +810,7 @@ function Show-WallpaperSettingsDialog {
             textColor       = $st.text
             focusColor      = $st.focus
             holidayColor    = $st.holiday
+            doneColor       = $st.done
             layoutMode      = ($cmbLayout.SelectedIndex + 1)
         }
         Save-Settings $newSettings
@@ -804,16 +833,16 @@ function Show-WallpaperSettingsDialog {
     return $saved
 }
 
-# Modal dialog to edit an existing event's text and color. Seeded from $item
-# ({text,color}); returns a new {text,color} PSCustomObject on OK, or $null on
-# cancel (or when the text is left blank, mirroring the "新增" empty-text guard).
+# Modal dialog to edit an existing event's text, color and done state. Seeded from
+# $item ({text,color,done}); returns a new {text,color,done} PSCustomObject on OK, or
+# $null on cancel (or when the text is left blank, mirroring the "新增" empty-text guard).
 function Show-EventEditDialog($item) {
     # Working color state, mutated by the 選色 closure below (same pattern as Add-ColorRow).
     $st = @{ color = $item.color }
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "編輯行程"
-    $dlg.Size = New-Object System.Drawing.Size(370, 190)
+    $dlg.Size = New-Object System.Drawing.Size(370, 235)
     $dlg.StartPosition = 'CenterParent'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -860,16 +889,25 @@ function Show-EventEditDialog($item) {
     }.GetNewClosure())
     $dlg.Controls.Add($btnColor)
 
+    # "已完成" checkbox. Seeded from the item's done flag (legacy items normalize to
+    # not-done); when checked, the render greys the event out with the done color.
+    $chkDone = New-Object System.Windows.Forms.CheckBox
+    $chkDone.Text = "已完成"
+    $chkDone.Location = New-Object System.Drawing.Point(95, 95)
+    $chkDone.Size = New-Object System.Drawing.Size(200, 24)
+    $chkDone.Checked = ($item.PSObject.Properties.Name -contains 'done') -and [bool]$item.done
+    $dlg.Controls.Add($chkDone)
+
     $okButton = New-Object System.Windows.Forms.Button
     $okButton.Text = "確定"
-    $okButton.Location = New-Object System.Drawing.Point(85, 110)
+    $okButton.Location = New-Object System.Drawing.Point(85, 145)
     $okButton.Size = New-Object System.Drawing.Size(90, 32)
     $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($okButton)
 
     $cancelButton = New-Object System.Windows.Forms.Button
     $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(190, 110)
+    $cancelButton.Location = New-Object System.Drawing.Point(190, 145)
     $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
     $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($cancelButton)
@@ -881,7 +919,7 @@ function Show-EventEditDialog($item) {
     $edited = $null
     if ($result -eq [System.Windows.Forms.DialogResult]::OK -and `
         -not [string]::IsNullOrWhiteSpace($txtEdit.Text)) {
-        $edited = [PSCustomObject]@{ text = $txtEdit.Text; color = $st.color }
+        $edited = [PSCustomObject]@{ text = $txtEdit.Text; color = $st.color; done = $chkDone.Checked }
     }
     $dlg.Dispose()
     return $edited
@@ -976,7 +1014,7 @@ $addButton.Add_Click({
     if ($script:CurrentMonthEvents.ContainsKey($dateKey)) {
         $items = @($script:CurrentMonthEvents[$dateKey])
     }
-    $newItem = [PSCustomObject]@{ text = $textBox.Text; color = $script:SelectedEventColor }
+    $newItem = [PSCustomObject]@{ text = $textBox.Text; color = $script:SelectedEventColor; done = $false }
     $items += $newItem
     $script:CurrentMonthEvents[$dateKey] = $items
 
