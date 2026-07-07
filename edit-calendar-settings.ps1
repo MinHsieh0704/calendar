@@ -177,8 +177,14 @@ function Invoke-WallpaperRefresh([DateTime]$date) {
         Write-Warning "找不到 render-calendar-wallpaper.ps1,略過桌布更新。請確認兩隻腳本放在同一資料夾。"
         return
     }
+    # The wallpaper shows three months (previous / current / next) and the render only
+    # applies itself as wallpaper when anchored on the real current month (it is launched
+    # without -Month, so it defaults to today). A change to ANY of those three visible
+    # months must therefore trigger a render; only edits to months outside that window
+    # (which would not appear anyway) are skipped.
     $today = Get-Date
-    if ($date.Year -eq $today.Year -and $date.Month -eq $today.Month) {
+    $monthsFromNow = ($date.Year - $today.Year) * 12 + ($date.Month - $today.Month)
+    if ([Math]::Abs($monthsFromNow) -le 1) {
         Start-Process -FilePath "powershell.exe" `
             -ArgumentList "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RenderScript`" -HideConsole" `
             -WindowStyle Hidden
@@ -1541,7 +1547,7 @@ $calendar.Add_DateSelected({
 
 $wallpaperSettingsButton.Add_Click({
     # Settings affect the current wallpaper regardless of the selected date, so
-    # refresh against today (Invoke-WallpaperRefresh only renders the real month).
+    # refresh against today (which always falls in the rendered three-month window).
     if (Show-WallpaperSettingsDialog) {
         Invoke-WallpaperRefresh (Get-Date)
     }
@@ -1549,7 +1555,7 @@ $wallpaperSettingsButton.Add_Click({
 
 $fixedSchedButton.Add_Click({
     # Fixed schedules are global (not tied to the selected date), so refresh against
-    # today (Invoke-WallpaperRefresh only renders the real month anyway).
+    # today (which always falls in the rendered three-month window).
     if (Show-FixedSchedulesDialog) {
         Invoke-WallpaperRefresh (Get-Date)
     }
