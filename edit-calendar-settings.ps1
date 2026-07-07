@@ -291,9 +291,21 @@ function Normalize-FixedSchedule($item) {
         if (@('none','backward','forward') -contains $a) { $adj = $a }
     }
 
+    # doneDates lists the yyyy-MM-dd occurrence dates the user has marked completed - done is
+    # per occurrence (this date), not per whole schedule. Coerced to an array of well-formed
+    # date strings so a single-element array that JSON round-tripped to a scalar (or a stray
+    # null) still normalizes cleanly. Legacy entries without the field default to none-done.
+    $doneDates = @()
+    if ($item.PSObject.Properties.Name -contains 'doneDates') {
+        foreach ($dd in @($item.doneDates)) {
+            $ds = [string]$dd
+            if ($ds -match '^\d{4}-\d{2}-\d{2}$') { $doneDates += $ds }
+        }
+    }
+
     return [PSCustomObject]@{
         text = $text; color = $color; bgColor = $bgColor
-        freq = $freq; monthDay = $md; weekDay = $wd; month = $mo; holidayAdjust = $adj
+        freq = $freq; monthDay = $md; weekDay = $wd; month = $mo; holidayAdjust = $adj; doneDates = $doneDates
     }
 }
 
@@ -334,6 +346,113 @@ function Save-FixedSchedules($list) {
     } catch {
         [System.Windows.Forms.MessageBox]::Show("儲存固定排程失敗: $_", "錯誤") | Out-Null
     }
+}
+
+# ------------------------------------------------------------------
+# Per-occurrence "done" needs to show, for a selected date, which fixed schedules occur on
+# that (post-holiday-adjustment) date, so the day list can toggle them. That requires the
+# holiday resolver + occurrence math that was originally render-only. It is DUPLICATED here
+# from render-calendar-wallpaper.ps1 (Load-Holidays / Get-HolidaysForYear / Test-IsHolidayDate
+# / Get-AdjustedDate); keep both copies in sync like the other shared helpers. Load-Holidays
+# reads the offline holidays-yyyy.json only (the edit dialog never hits the network either).
+# ------------------------------------------------------------------
+function Load-Holidays([DateTime]$date) {
+    $path = Join-Path $DataFolder ("holidays-{0:yyyy}.json" -f $date)
+    if (-not (Test-Path $path)) { return @{} }
+    try {
+        $json = Get-Content -Path $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($json)) { return @{} }
+        $arr = $json | ConvertFrom-Json
+        $result = @{}
+        foreach ($entry in @($arr)) {
+            if (-not ($entry.PSObject.Properties.Name -contains 'date')) { continue }
+            $raw = [string]$entry.date          # "YYYYMMDD"
+            if ($raw.Length -ne 8) { continue }
+            $key = "{0}-{1}-{2}" -f $raw.Substring(0,4), $raw.Substring(4,2), $raw.Substring(6,2)
+            $isH = $false
+            if ($entry.PSObject.Properties.Name -contains 'isHoliday') { $isH = [bool]$entry.isHoliday }
+            $result[$key] = [PSCustomObject]@{ isHoliday = $isH }
+        }
+        return $result
+    } catch {
+        Write-Warning "Failed to read $path, holidays fall back to weekends only. Error: $_"
+        return @{}
+    }
+}
+
+$script:HolidayYearCache = @{}
+function Get-HolidaysForYear([int]$year) {
+    if (-not $script:HolidayYearCache.ContainsKey($year)) {
+        $script:HolidayYearCache[$year] = Load-Holidays (Get-Date -Year $year -Month 1 -Day 1)
+    }
+    return $script:HolidayYearCache[$year]
+}
+function Test-IsHolidayDate([DateTime]$d) {
+    $map = Get-HolidaysForYear $d.Year
+    $key = "{0:yyyy-MM-dd}" -f $d
+    if ($map.ContainsKey($key)) { return [bool]$map[$key].isHoliday }
+    return ($d.DayOfWeek -eq [System.DayOfWeek]::Sunday -or $d.DayOfWeek -eq [System.DayOfWeek]::Saturday)
+}
+function Get-AdjustedDate([DateTime]$d, [string]$mode) {
+    if ($mode -ne 'backward' -and $mode -ne 'forward') { return $d }
+    $step = if ($mode -eq 'backward') { -1 } else { 1 }
+    $cur = $d
+    for ($i = 0; $i -lt 31 -and (Test-IsHolidayDate $cur); $i++) {
+        $cur = $cur.AddDays($step)
+    }
+    return $cur
+}
+
+# For a selected date, return the fixed schedules that render on it (after holiday adjustment),
+# each as a list item the day list can show + toggle. Mirrors Build-FixedOccurrences but is
+# inverted (one date, and it carries schedIndex so the toggle can update the right schedule's
+# doneDates). Neighbouring months are scanned too so an occurrence a holiday shift drifts onto
+# this date is found. isFixed tags these apart from the day's own events in the shared list.
+function Get-FixedOccurrencesForDate($schedules, [DateTime]$date) {
+    $result = @()
+    $arr = @($schedules)
+    if ($arr.Count -eq 0) { return $result }
+    $key = "{0:yyyy-MM-dd}" -f $date
+    for ($si = 0; $si -lt $arr.Count; $si++) {
+        $s = $arr[$si]
+        $matched = $false
+        foreach ($mOff in -1..1) {
+            $m = $date.AddMonths($mOff)
+            $daysInMonth = [DateTime]::DaysInMonth($m.Year, $m.Month)
+            $rawDates = @()
+            switch ($s.freq) {
+                'monthly' {
+                    $dom = [Math]::Min($s.monthDay, $daysInMonth)
+                    $rawDates += (Get-Date -Year $m.Year -Month $m.Month -Day $dom)
+                }
+                'yearly' {
+                    if ($s.month -eq $m.Month) {
+                        $dom = [Math]::Min($s.monthDay, $daysInMonth)
+                        $rawDates += (Get-Date -Year $m.Year -Month $m.Month -Day $dom)
+                    }
+                }
+                'weekly' {
+                    for ($d = 1; $d -le $daysInMonth; $d++) {
+                        $dt = Get-Date -Year $m.Year -Month $m.Month -Day $d
+                        if ([int]$dt.DayOfWeek -eq $s.weekDay) { $rawDates += $dt }
+                    }
+                }
+            }
+            foreach ($raw in $rawDates) {
+                $adj = Get-AdjustedDate $raw $s.holidayAdjust
+                if (("{0:yyyy-MM-dd}" -f $adj) -eq $key) { $matched = $true; break }
+            }
+            if ($matched) { break }
+        }
+        if ($matched) {
+            $isDone = @($s.doneDates) -contains $key
+            $result += [PSCustomObject]@{
+                isFixed = $true; schedIndex = $si; date = $key
+                text = $s.text; color = $s.color; bgColor = $s.bgColor; done = $isDone
+            }
+        }
+    }
+    return $result
 }
 
 # ------------------------------------------------------------------
@@ -469,6 +588,10 @@ function Save-Settings($settings) {
 $script:SelectedDate = Get-Date
 $script:CurrentMonthEvents = Load-MonthEvents $script:SelectedDate
 $script:CurrentMonthDayColors = Load-DayColors $script:SelectedDate
+# Fixed schedules are global (not per-month); loaded once and reloaded after the 固定排程
+# manager edits them. The selected date's occurrences are shown in the day list so an
+# individual occurrence can be toggled done (its date is stored in the schedule's doneDates).
+$script:FixedSchedules = Load-FixedSchedules
 $script:SelectedEventColor = "#4DABF7"  # default color used for newly added events
 $script:DefaultDayBgColor  = "#FFF3B0"  # picker seed when the selected day has no color yet
 $script:SuppressDayBgOpacity = $false   # guards the per-day opacity ValueChanged during programmatic refresh
@@ -566,6 +689,15 @@ $eventsLabel.Location = New-Object System.Drawing.Point(10, 230)
 $eventsLabel.Size = New-Object System.Drawing.Size(100, 20)
 $form.Controls.Add($eventsLabel)
 
+# Discoverability hint: fixed-schedule occurrences show here as "[固定]"; double-clicking one
+# toggles just this date's done state (the rest of the recurrence is unaffected).
+$eventsHint = New-Object System.Windows.Forms.Label
+$eventsHint.Text = "([固定] 雙擊編輯本日已完成)"
+$eventsHint.Location = New-Object System.Drawing.Point(110, 232)
+$eventsHint.Size = New-Object System.Drawing.Size(280, 20)
+$eventsHint.ForeColor = [System.Drawing.Color]::Gray
+$form.Controls.Add($eventsHint)
+
 $listBox = New-Object System.Windows.Forms.ListBox
 $listBox.Location = New-Object System.Drawing.Point(10, 255)
 $listBox.Size = New-Object System.Drawing.Size(380, 130)
@@ -587,15 +719,19 @@ $listBox.Add_DrawItem({
     $e.Graphics.DrawRectangle([System.Drawing.Pens]::Gray, $swatchRect)
     $swatchBrush.Dispose()
 
-    # Completed events are shown struck-through and (when not selected) greyed out,
-    # mirroring how the render greys them with the done color.
+    # Completed items are shown struck-through and (when not selected) greyed out, mirroring
+    # how the render greys them with the done color. Both the day's own events and fixed-
+    # schedule occurrences carry a 'done' flag; the latter (isFixed) are prefixed "[固定]"
+    # and their done is per this date, edited via a double-click child dialog.
+    $isFixed = ($item.PSObject.Properties.Name -contains 'isFixed') -and [bool]$item.isFixed
     $isDone = ($item.PSObject.Properties.Name -contains 'done') -and [bool]$item.done
     $isSelected = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -eq [System.Windows.Forms.DrawItemState]::Selected)
     $textBrush = if ($isSelected) { [System.Drawing.SystemBrushes]::HighlightText }
                  elseif ($isDone)  { [System.Drawing.Brushes]::Gray }
                  else              { [System.Drawing.SystemBrushes]::ControlText }
     $drawFont = if ($isDone) { New-Object System.Drawing.Font($e.Font, [System.Drawing.FontStyle]::Strikeout) } else { $e.Font }
-    $e.Graphics.DrawString($item.text, $drawFont, $textBrush, ($e.Bounds.X + 24), ($e.Bounds.Y + 3))
+    $label = if ($isFixed) { "[固定] " + [string]$item.text } else { [string]$item.text }
+    $e.Graphics.DrawString($label, $drawFont, $textBrush, ($e.Bounds.X + 24), ($e.Bounds.Y + 3))
     if ($isDone) { $drawFont.Dispose() }
 
     $e.DrawFocusRectangle()
@@ -653,6 +789,12 @@ function Refresh-EventsList {
     $dateLabel.Text = "選取日期: {0:yyyy/MM/dd} ({1})" -f $script:SelectedDate, $dayName
 
     $listBox.Items.Clear()
+    # Fixed-schedule occurrences for this date first (matching the render order, where fixed
+    # anchors are drawn before the day's own events). These are tagged isFixed so the edit/
+    # delete/toggle handlers treat them apart from the day's own events.
+    foreach ($fx in (Get-FixedOccurrencesForDate $script:FixedSchedules $script:SelectedDate)) {
+        $listBox.Items.Add($fx) | Out-Null
+    }
     if ($script:CurrentMonthEvents.ContainsKey($dateKey)) {
         foreach ($item in $script:CurrentMonthEvents[$dateKey]) {
             $listBox.Items.Add($item) | Out-Null
@@ -1397,6 +1539,8 @@ function Show-FixedScheduleEditDialog($item) {
             weekDay       = $cmbWeek.SelectedIndex
             month         = [int]$numYMon.Value
             holidayAdjust = $adjCodes[$cmbAdj.SelectedIndex]
+            # Editing the template must not wipe the per-occurrence done history: carry it through.
+            doneDates     = $(if ($item.PSObject.Properties.Name -contains 'doneDates') { @($item.doneDates) } else { @() })
         }
     }
     $dlg.Dispose()
@@ -1411,7 +1555,7 @@ function Refresh-FixedList {
 }
 
 function Add-FixedSchedule {
-    $default = [PSCustomObject]@{ text=''; color='#4DABF7'; bgColor=''; freq='monthly'; monthDay=1; weekDay=1; month=1; holidayAdjust='none' }
+    $default = [PSCustomObject]@{ text=''; color='#4DABF7'; bgColor=''; freq='monthly'; monthDay=1; weekDay=1; month=1; holidayAdjust='none'; doneDates=@() }
     $edited = Show-FixedScheduleEditDialog $default
     if ($null -ne $edited) {
         $script:FixedWork.Add($edited) | Out-Null
@@ -1557,6 +1701,10 @@ $fixedSchedButton.Add_Click({
     # Fixed schedules are global (not tied to the selected date), so refresh against
     # today (which always falls in the rendered three-month window).
     if (Show-FixedSchedulesDialog) {
+        # The manager saved its add/edit/delete to disk; reload the in-memory copy so the
+        # selected day's list shows the current occurrences.
+        $script:FixedSchedules = Load-FixedSchedules
+        Refresh-EventsList
         Invoke-WallpaperRefresh (Get-Date)
     }
 })
@@ -1576,13 +1724,22 @@ $deleteButton.Add_Click({
         [System.Windows.Forms.MessageBox]::Show("請先選取要刪除的行程。", "提示") | Out-Null
         return
     }
+    $sel = $listBox.Items[$listBox.SelectedIndex]
+    if (($sel.PSObject.Properties.Name -contains 'isFixed') -and [bool]$sel.isFixed) {
+        [System.Windows.Forms.MessageBox]::Show("固定排程請至「固定排程…」管理;雙擊可編輯本日已完成。", "提示") | Out-Null
+        return
+    }
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
 
-    # Rebuild the list excluding the selected index so duplicate-text entries
-    # are handled correctly - only the clicked item is removed.
+    # Rebuild the day's own events excluding the selected index (so duplicate-text entries are
+    # handled correctly). Fixed occurrences (isFixed) exist in the list only for display/toggle
+    # and are never persisted into the day's events, so skip them here.
     $remaining = @()
     for ($i = 0; $i -lt $listBox.Items.Count; $i++) {
-        if ($i -ne $listBox.SelectedIndex) { $remaining += $listBox.Items[$i] }
+        $it = $listBox.Items[$i]
+        if (($it.PSObject.Properties.Name -contains 'isFixed') -and [bool]$it.isFixed) { continue }
+        if ($i -eq $listBox.SelectedIndex) { continue }
+        $remaining += $it
     }
 
     if ($remaining.Count -gt 0) {
@@ -1596,6 +1753,73 @@ $deleteButton.Add_Click({
     Invoke-WallpaperRefresh $script:SelectedDate
 })
 
+# Child dialog for a fixed-schedule occurrence. Unlike a normal event it has only a "已完成"
+# checkbox for THIS date - the recurrence rule, text and colors are edited in the 固定排程
+# manager, not per occurrence. Seeded from this date's done state; returns the checkbox value
+# ($true/$false) on OK, or $null on cancel.
+function Show-FixedOccurrenceDoneDialog($occ) {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "編輯固定排程"
+    $dlg.Size = New-Object System.Drawing.Size(320, 190)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = "{0}　[固定] {1}" -f $occ.date, $occ.text
+    $lbl.Location = New-Object System.Drawing.Point(15, 18)
+    $lbl.Size = New-Object System.Drawing.Size(285, 44)
+    $dlg.Controls.Add($lbl)
+
+    $chk = New-Object System.Windows.Forms.CheckBox
+    $chk.Text = "已完成"
+    $chk.Location = New-Object System.Drawing.Point(18, 70)
+    $chk.Size = New-Object System.Drawing.Size(200, 24)
+    $chk.Checked = [bool]$occ.done
+    $dlg.Controls.Add($chk)
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = "確定"
+    $ok.Location = New-Object System.Drawing.Point(40, 110)
+    $ok.Size = New-Object System.Drawing.Size(90, 32)
+    $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($ok)
+
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = "取消"
+    $cancel.Location = New-Object System.Drawing.Point(150, 110)
+    $cancel.Size = New-Object System.Drawing.Size(90, 32)
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($cancel)
+
+    $dlg.AcceptButton = $ok
+    $dlg.CancelButton = $cancel
+
+    $result = $dlg.ShowDialog()
+    $ret = if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [bool]$chk.Checked } else { $null }
+    $dlg.Dispose()
+    return $ret
+}
+
+# Apply THIS date's done state for a fixed-schedule occurrence: make the source schedule's
+# doneDates contain (or not) the occurrence date to match $done, persist, and refresh so the
+# list + wallpaper update. The occurrence carries schedIndex into $script:FixedSchedules
+# (stable within a refresh cycle).
+function Set-FixedDone($occ, [bool]$done) {
+    $idx = [int]$occ.schedIndex
+    if ($idx -lt 0 -or $idx -ge @($script:FixedSchedules).Count) { return }
+    $s = $script:FixedSchedules[$idx]
+    $dateKey = [string]$occ.date
+    $dd = @(@($s.doneDates) | Where-Object { $_ -ne $dateKey })   # drop any existing entry
+    if ($done) { $dd = @($dd) + $dateKey }                        # add back only if now done
+    $s.doneDates = @($dd)
+    Save-FixedSchedules $script:FixedSchedules
+    Refresh-EventsList
+    Invoke-WallpaperRefresh $script:SelectedDate
+}
+
 # Shared by the "編輯選取的行程" button and double-clicking a list item.
 function Edit-SelectedEvent {
     if ($listBox.SelectedIndex -lt 0) {
@@ -1603,16 +1827,29 @@ function Edit-SelectedEvent {
         return
     }
     $selectedIndex = $listBox.SelectedIndex
+    $sel = $listBox.Items[$selectedIndex]
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
 
-    $edited = Show-EventEditDialog $listBox.Items[$selectedIndex]
+    # A fixed-schedule occurrence's recurrence/colors are edited in the 固定排程 manager; here a
+    # child dialog only sets THIS date's done state (add/remove it from the schedule's doneDates).
+    if (($sel.PSObject.Properties.Name -contains 'isFixed') -and [bool]$sel.isFixed) {
+        $newDone = Show-FixedOccurrenceDoneDialog $sel
+        if ($null -eq $newDone) { return }
+        Set-FixedDone $sel ([bool]$newDone)
+        return
+    }
+
+    $edited = Show-EventEditDialog $sel
     if ($null -eq $edited) { return }
 
-    # Rebuild the list, replacing only the selected index so duplicate-text
-    # entries are handled correctly (mirrors the delete handler's approach).
+    # Rebuild the day's own events, replacing only the selected item so duplicate-text entries
+    # are handled correctly. Fixed occurrences (isFixed) are display-only and must not be
+    # written into the day's events, so skip them.
     $items = @()
     for ($i = 0; $i -lt $listBox.Items.Count; $i++) {
-        if ($i -eq $selectedIndex) { $items += $edited } else { $items += $listBox.Items[$i] }
+        $it = $listBox.Items[$i]
+        if (($it.PSObject.Properties.Name -contains 'isFixed') -and [bool]$it.isFixed) { continue }
+        if ($i -eq $selectedIndex) { $items += $edited } else { $items += $it }
     }
     $script:CurrentMonthEvents[$dateKey] = $items
 

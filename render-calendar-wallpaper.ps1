@@ -287,9 +287,21 @@ function Normalize-FixedSchedule($item) {
         if (@('none','backward','forward') -contains $a) { $adj = $a }
     }
 
+    # doneDates lists the yyyy-MM-dd occurrence dates the user has marked completed - done is
+    # per occurrence (this date), not per whole schedule. Coerced to an array of well-formed
+    # date strings so a single-element array that JSON round-tripped to a scalar (or a stray
+    # null) still normalizes cleanly. Legacy entries without the field default to none-done.
+    $doneDates = @()
+    if ($item.PSObject.Properties.Name -contains 'doneDates') {
+        foreach ($dd in @($item.doneDates)) {
+            $ds = [string]$dd
+            if ($ds -match '^\d{4}-\d{2}-\d{2}$') { $doneDates += $ds }
+        }
+    }
+
     return [PSCustomObject]@{
         text = $text; color = $color; bgColor = $bgColor
-        freq = $freq; monthDay = $md; weekDay = $wd; month = $mo; holidayAdjust = $adj
+        freq = $freq; monthDay = $md; weekDay = $wd; month = $mo; holidayAdjust = $adj; doneDates = $doneDates
     }
 }
 
@@ -378,7 +390,8 @@ function Build-FixedOccurrences($schedules, [DateTime]$fromMonth, [DateTime]$toM
                 $adj = Get-AdjustedDate $raw $s.holidayAdjust
                 $key = "{0:yyyy-MM-dd}" -f $adj
                 if (-not $map.ContainsKey($key)) { $map[$key] = @() }
-                $map[$key] += [PSCustomObject]@{ text = $s.text; color = $s.color; bgColor = $s.bgColor }
+                # done for THIS occurrence: the (post-adjustment) render date is in doneDates.
+                $map[$key] += [PSCustomObject]@{ text = $s.text; color = $s.color; bgColor = $s.bgColor; done = (@($s.doneDates) -contains $key) }
             }
         }
         $m = $m.AddMonths(1)
@@ -856,7 +869,8 @@ function Draw-Month {
 
         # Merge this day's fixed-schedule occurrences (drawn first, as always-there anchors
         # like payday) with the user's own events for this date. Fixed items may carry a
-        # background color painted just behind their text line; they are never "done".
+        # background color painted just behind their text line, and an individual occurrence
+        # (this date, via the schedule's doneDates) may be marked done -> greyed + struck-through.
         $fixedForDay = @()
         if ($null -ne $mFixed -and $mFixed.ContainsKey($dateKey)) { $fixedForDay = @($mFixed[$dateKey]) }
         $userForDay = @()
