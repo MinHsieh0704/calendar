@@ -663,19 +663,27 @@ $dayColors     = Load-DayColors $Month
 $dayColorsPrev = Load-DayColors $prevDate
 $dayColorsNext = Load-DayColors $nextDate
 
-$fontTitle      = New-Object System.Drawing.Font("Microsoft JhengHei", 26, [System.Drawing.FontStyle]::Bold)
-$fontHeader     = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
-$fontDay        = New-Object System.Drawing.Font("Microsoft JhengHei", 12)
-$fontDayToday   = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
-$fontDayHoliday = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
-# Event text at 1.5x the original size for readability (holiday names share it);
-# $lineH grows to match. Fewer chars fit per line, so $truncLen shrinks.
-$fontEvent      = New-Object System.Drawing.Font("Microsoft JhengHei", 13)
-# Struck-through variant used for completed (done=true) events, matching the list.
-$fontEventDone  = New-Object System.Drawing.Font("Microsoft JhengHei", 13, [System.Drawing.FontStyle]::Strikeout)
-# Half-height cells are tighter vertically, so cap events at 2 body lines.
-$titleAreaH = 52; $headerAreaH = 30; $barH = 26; $bodyTop = 29; $lineH = 26
-$truncLen = 7; $maxBodyLines = 2
+# Title / weekday-header / day-number fonts shrunk from the original 26/12/12 pt to
+# reclaim fixed vertical space ($titleAreaH, $headerAreaH, $barH below shrink to match)
+# so more of each cell's height is left for the (up to 5) event lines. The smaller
+# day-number font also lets $bodyTop start higher (less room reserved for the number).
+$fontTitle      = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
+$fontHeader     = New-Object System.Drawing.Font("Microsoft JhengHei", 10, [System.Drawing.FontStyle]::Bold)
+$fontDay        = New-Object System.Drawing.Font("Microsoft JhengHei", 9)
+$fontDayToday   = New-Object System.Drawing.Font("Microsoft JhengHei", 9, [System.Drawing.FontStyle]::Bold)
+$fontDayHoliday = New-Object System.Drawing.Font("Microsoft JhengHei", 9, [System.Drawing.FontStyle]::Bold)
+# Event text size and $lineH are deliberately NOT fixed here. Draw-Month sizes them per
+# panel from that month's actual cell height (see the adaptive block there): short 4-5
+# week months, whose cells are tall, get larger, well-spread text that fills the cell,
+# while the tightest 6-week month shrinks just enough that all $maxBodyLines lines still
+# clear the cell bottom. Holiday-name labels share the same per-panel event font.
+# Half-height cells are tight. $titleAreaH / $headerAreaH are the vertical bands the
+# (small) title and weekday header reserve above the grid; trimming them lifts the grid
+# so cells grow. The day number is drawn at the cell top (y+1), sitting fully inside the
+# today/holiday highlight bar ($barH-2 tall, so ~y+1..y+16); $bodyTop then starts the
+# event body just below that bar.
+$titleAreaH = 22; $headerAreaH = 20; $barH = 18; $bodyTop = 18
+$truncLen = 10; $maxBodyLines = 5
 
 # Panel geometry. With these zeroed margins/gaps the four quadrants tile the full
 # width and (canvasH - bottom margin) height edge-to-edge; raise $outerX / $gapX to
@@ -737,8 +745,9 @@ $today = Get-Date
 # current month: its title is drawn in the bright text color (neighbours get the
 # dimmed color) and today's highlight naturally lands in it. Cell geometry is derived
 # from the rectangle, so the same routine serves both the 1-row and 2x2 layouts.
-# Reads fonts, brushes, and the profile spacing constants ($titleAreaH, $barH,
-# $bodyTop, $lineH, $truncLen, $maxBodyLines) from the enclosing script scope.
+# Reads fixed fonts, brushes, and the profile spacing constants ($titleAreaH, $barH,
+# $bodyTop, $truncLen, $maxBodyLines) from the enclosing script scope; the event font
+# and $lineH are sized locally per panel from this month's cell height (see below).
 function Draw-Month {
     param($px, $py, $pw, $ph, [DateTime]$mDate, [bool]$isFocus, [hashtable]$mEvents, [hashtable]$mHolidays, [hashtable]$mDayColors, [hashtable]$mFixed)
 
@@ -753,6 +762,19 @@ function Draw-Month {
     # fixed-6-row height for short months) while never overflowing the panel.
     $rowsNeeded = [int][math]::Ceiling(($startCol + $daysInMonth) / 7.0)
     $cellH = ($py + $ph - $gridTop) / $rowsNeeded
+
+    # Size the event text to THIS month's cell height so each panel fills its own space:
+    # pick the largest line height that still packs $maxBodyLines lines between $bodyTop
+    # and the cell bottom (short 4-5 week months have taller cells -> bigger text; the
+    # tightest 6-week month shrinks so line 5 still clears the bottom), then an event
+    # font a touch smaller than the line. Clamped to a readable 8-12 pt / 11-18 px range
+    # so tiny screens stay legible and huge (4-week / high-res) cells don't balloon.
+    $lineH = [int][math]::Floor(($cellH - $bodyTop - 2) / $maxBodyLines)
+    if ($lineH -lt 11) { $lineH = 11 } elseif ($lineH -gt 18) { $lineH = 18 }
+    $evPt = [int][math]::Floor($lineH / 1.5)
+    if ($evPt -lt 8) { $evPt = 8 } elseif ($evPt -gt 12) { $evPt = 12 }
+    $fontEvent     = New-Object System.Drawing.Font("Microsoft JhengHei", $evPt)
+    $fontEventDone = New-Object System.Drawing.Font("Microsoft JhengHei", $evPt, [System.Drawing.FontStyle]::Strikeout)
 
     # Month title. Use {0:%M} not {0:M}: a lone "M" is .NET's MonthDay pattern
     # (e.g. "8月1日"), whereas "%M" is the numeric month. The current month's title is
@@ -788,7 +810,15 @@ function Draw-Month {
             $dayBgBrush.Dispose()
         }
 
+        # Cell border. Draw it with smoothing OFF so the 1px pen lands on a single
+        # device pixel: the cell coordinates are fractional ($cellW = $pw/7), and under
+        # the global AntiAlias mode a 1px line at a fractional position gets smeared
+        # across ~2 pixels (looking like a soft ~2px border). Restore smoothing right
+        # after so the highlight bars and text keep their anti-aliasing.
+        $prevSmoothing = $graphics.SmoothingMode
+        $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
         $graphics.DrawRectangle($penGrid, $x, $y, $cellW, $cellH)
+        $graphics.SmoothingMode = $prevSmoothing
 
         $isToday = ($today.Year -eq $firstDay.Year -and $today.Month -eq $firstDay.Month -and $today.Day -eq $day)
 
@@ -834,7 +864,7 @@ function Draw-Month {
         $dayEvents = @($fixedForDay) + @($userForDay)
 
         if ($dayEvents.Count -gt 0) {
-            $graphics.DrawString("$day ( $($dayEvents.Count) )", $useFont, $useBrush, ($x + 6), ($y + 3))
+            $graphics.DrawString("$day ( $($dayEvents.Count) )", $useFont, $useBrush, ($x + 6), ($y + 1))
 
             # Keep the cell body to at most $maxBodyLines lines, reserving the holiday-name line.
             $maxLines = [Math]::Min($maxBodyLines - $bodyLine, $dayEvents.Count)
@@ -866,9 +896,13 @@ function Draw-Month {
                 $eventBrush.Dispose()
             }
         } else {
-            $graphics.DrawString("$day", $useFont, $useBrush, ($x + 6), ($y + 3))
+            $graphics.DrawString("$day", $useFont, $useBrush, ($x + 6), ($y + 1))
         }
     }
+
+    # Per-panel event fonts were created for this month's cell size; release them.
+    $fontEvent.Dispose()
+    $fontEventDone.Dispose()
 }
 
 # Each panel draws its own month's events and holidays.
