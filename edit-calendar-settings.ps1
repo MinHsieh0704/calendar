@@ -1919,4 +1919,8 @@ $dayBgClearButton.Add_Click({
 })
 
 Refresh-EventsList
+# Render the wallpaper once on launch so it reflects the current data/settings before
+# the user makes any edit (Get-Date anchors on today, so this always passes the +-1
+# month window inside Invoke-WallpaperRefresh and triggers a render).
+Invoke-WallpaperRefresh (Get-Date)
 [System.Windows.Forms.Application]::Run($form)
