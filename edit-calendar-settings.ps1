@@ -623,10 +623,11 @@ $calendar.MaxSelectionCount = 1
 $calendar.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 9)
 $form.Controls.Add($calendar)
 
-# --- Right column, group 1: wallpaper + fixed-schedule settings. 固定排程 sits directly
-# under 桌布設定 (same size) so the two global-settings entry points read as one group. ---
+# --- Right column, group 1: wallpaper / color / fixed-schedule settings. 桌布設定 and 顏色設定
+# share the top row; 固定排程 spans the row below so the three global-settings entry points read
+# as one group. ---
 $grpSettings = New-Object System.Windows.Forms.GroupBox
-$grpSettings.Text = "桌布 / 排程"
+$grpSettings.Text = "桌布 / 顏色 / 排程"
 $grpSettings.Location = New-Object System.Drawing.Point(256, 8)
 $grpSettings.Size = New-Object System.Drawing.Size(180, 96)
 $form.Controls.Add($grpSettings)
@@ -634,8 +635,14 @@ $form.Controls.Add($grpSettings)
 $wallpaperSettingsButton = New-Object System.Windows.Forms.Button
 $wallpaperSettingsButton.Text = "桌布設定"
 $wallpaperSettingsButton.Location = New-Object System.Drawing.Point(14, 24)
-$wallpaperSettingsButton.Size = New-Object System.Drawing.Size(152, 30)
+$wallpaperSettingsButton.Size = New-Object System.Drawing.Size(74, 30)
 $grpSettings.Controls.Add($wallpaperSettingsButton)
+
+$colorSettingsButton = New-Object System.Windows.Forms.Button
+$colorSettingsButton.Text = "顏色設定"
+$colorSettingsButton.Location = New-Object System.Drawing.Point(92, 24)
+$colorSettingsButton.Size = New-Object System.Drawing.Size(74, 30)
+$grpSettings.Controls.Add($colorSettingsButton)
 
 $fixedSchedButton = New-Object System.Windows.Forms.Button
 $fixedSchedButton.Text = "固定排程"
@@ -807,8 +814,46 @@ function Refresh-DayBgSwatch {
     $script:SuppressDayBgOpacity = $false
 }
 
-# Modal dialog to edit the calendar's wallpaper size/position AND colors
-# (background, text, today-focus) plus the background photo. Returns $true if saved.
+# Build a "label + swatch + 選色 button" row wired to a ColorDialog; returns the swatch/button
+# so callers can enable/disable the row. Module-level so both the wallpaper (background) dialog
+# and the colors dialog share one implementation. GetNewClosure() captures $swatch/$stateRef/$key
+# so each row edits its own state entry.
+function Add-ColorRow($parent, $labelText, $y, $stateRef, $key) {
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = $labelText
+    $lbl.Location = New-Object System.Drawing.Point(15, ($y + 3))
+    $lbl.Size = New-Object System.Drawing.Size(150, 24)
+    $parent.Controls.Add($lbl)
+
+    $swatch = New-Object System.Windows.Forms.Panel
+    $swatch.Location = New-Object System.Drawing.Point(175, $y)
+    $swatch.Size = New-Object System.Drawing.Size(28, 24)
+    $swatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $swatch.BackColor = Convert-HexToColor $stateRef[$key]
+    $parent.Controls.Add($swatch)
+
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = "選色"
+    $btn.Location = New-Object System.Drawing.Point(210, ($y - 2))
+    $btn.Size = New-Object System.Drawing.Size(60, 28)
+    $btn.Add_Click({
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.Color = $swatch.BackColor
+        $cd.FullOpen = $true
+        if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $stateRef[$key] = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+            $swatch.BackColor = $cd.Color
+        }
+    }.GetNewClosure())
+    $parent.Controls.Add($btn)
+
+    return [PSCustomObject]@{ Swatch = $swatch; Button = $btn }
+}
+
+# Modal dialog to edit the calendar's wallpaper size/position, background (transparency, solid
+# color, photo) and the three-month layout. Text/focus/holiday/done colors live in the separate
+# 顏色設定 dialog (Show-ColorSettingsDialog); this dialog preserves those settings fields
+# untouched. Returns $true if saved.
 function Show-WallpaperSettingsDialog {
     $current = Load-Settings
 
@@ -817,56 +862,18 @@ function Show-WallpaperSettingsDialog {
     $vCodes = @('top','middle','bottom')
     $vNames = @('靠上','置中','靠下')
 
-    # Working color state (mutated by the color-picker closures below). backgroundColor
+    # Working background state (mutated by the color-picker closure below). backgroundColor
     # is split into a transparency checkbox plus a solid-color value; keep a usable hex
-    # for the color picker even while 'transparent' is selected.
+    # for the color picker even while 'transparent' is selected. Text/focus/holiday/done colors
+    # are edited in Show-ColorSettingsDialog, so they are not part of this dialog's state.
     $st = @{
         bg       = if ($current.backgroundColor -eq 'transparent') { '#181818' } else { $current.backgroundColor }
-        text     = $current.textColor
-        focus    = $current.focusColor
-        holiday  = $current.holidayColor
-        done     = $current.doneColor
         newImage = $null   # $null = leave base photo as-is; '__CLEAR__' = remove it; else a source path to copy in
     }
 
-    # Build a "label + swatch + 選色 button" row wired to a ColorDialog. Returns the
-    # swatch/button so callers can enable/disable the row. GetNewClosure() captures
-    # $swatch/$stateRef/$key so each row edits its own state entry.
-    function Add-ColorRow($parent, $labelText, $y, $stateRef, $key) {
-        $lbl = New-Object System.Windows.Forms.Label
-        $lbl.Text = $labelText
-        $lbl.Location = New-Object System.Drawing.Point(15, ($y + 3))
-        $lbl.Size = New-Object System.Drawing.Size(150, 24)
-        $parent.Controls.Add($lbl)
-
-        $swatch = New-Object System.Windows.Forms.Panel
-        $swatch.Location = New-Object System.Drawing.Point(175, $y)
-        $swatch.Size = New-Object System.Drawing.Size(28, 24)
-        $swatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-        $swatch.BackColor = Convert-HexToColor $stateRef[$key]
-        $parent.Controls.Add($swatch)
-
-        $btn = New-Object System.Windows.Forms.Button
-        $btn.Text = "選色"
-        $btn.Location = New-Object System.Drawing.Point(210, ($y - 2))
-        $btn.Size = New-Object System.Drawing.Size(60, 28)
-        $btn.Add_Click({
-            $cd = New-Object System.Windows.Forms.ColorDialog
-            $cd.Color = $swatch.BackColor
-            $cd.FullOpen = $true
-            if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                $stateRef[$key] = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
-                $swatch.BackColor = $cd.Color
-            }
-        }.GetNewClosure())
-        $parent.Controls.Add($btn)
-
-        return [PSCustomObject]@{ Swatch = $swatch; Button = $btn }
-    }
-
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "桌布設定 (尺寸/位置/顏色)"
-    $dlg.Size = New-Object System.Drawing.Size(380, 792)
+    $dlg.Text = "桌布設定 (尺寸/位置/背景)"
+    $dlg.Size = New-Object System.Drawing.Size(380, 540)
     $dlg.StartPosition = 'CenterScreen'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -959,9 +966,9 @@ function Show-WallpaperSettingsDialog {
     $hint.ForeColor = [System.Drawing.Color]::Gray
     $dlg.Controls.Add($hint)
 
-    # --- Colors ---
+    # --- Background (透明 / 純色 / 圖片) ---
     $lblColors = New-Object System.Windows.Forms.Label
-    $lblColors.Text = "顏色設定"
+    $lblColors.Text = "背景"
     $lblColors.Location = New-Object System.Drawing.Point(15, 232)
     $lblColors.Size = New-Object System.Drawing.Size(345, 22)
     $lblColors.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10, [System.Drawing.FontStyle]::Bold)
@@ -1031,63 +1038,9 @@ function Show-WallpaperSettingsDialog {
     $imgHint.ForeColor = [System.Drawing.Color]::Gray
     $dlg.Controls.Add($imgHint)
 
-    $textRow  = Add-ColorRow $dlg "日期/月份文字" 396 $st 'text'
-    $focusRow = Add-ColorRow $dlg "當日焦點顏色" 430 $st 'focus'
-
-    # Opacity of today's highlight bar (the "底色" behind the day number). The number
-    # itself stays opaque; only the bar reuses focusColor at this 0-100 % alpha.
-    $numFocusOp = New-Object System.Windows.Forms.NumericUpDown
-    $numFocusOp.Location = New-Object System.Drawing.Point(275, 430)
-    $numFocusOp.Size = New-Object System.Drawing.Size(48, 24)
-    $numFocusOp.Minimum = 0; $numFocusOp.Maximum = 100
-    $numFocusOp.Value = [Math]::Max(0, [Math]::Min(100, $current.focusBarOpacity))
-    $dlg.Controls.Add($numFocusOp)
-    $lblFocusOp = New-Object System.Windows.Forms.Label
-    $lblFocusOp.Text = "%"
-    $lblFocusOp.Location = New-Object System.Drawing.Point(323, 433)
-    $lblFocusOp.Size = New-Object System.Drawing.Size(42, 24)
-    $dlg.Controls.Add($lblFocusOp)
-
-    $focusHint = New-Object System.Windows.Forms.Label
-    $focusHint.Text = "當日焦點色用於當天日期文字;當天底色為同色,不透明度以右側 % 欄位調整。"
-    $focusHint.Location = New-Object System.Drawing.Point(15, 464)
-    $focusHint.Size = New-Object System.Drawing.Size(350, 34)
-    $focusHint.ForeColor = [System.Drawing.Color]::Gray
-    $dlg.Controls.Add($focusHint)
-
-    $holidayRow = Add-ColorRow $dlg "假日焦點顏色" 502 $st 'holiday'
-
-    $numHolidayOp = New-Object System.Windows.Forms.NumericUpDown
-    $numHolidayOp.Location = New-Object System.Drawing.Point(275, 502)
-    $numHolidayOp.Size = New-Object System.Drawing.Size(48, 24)
-    $numHolidayOp.Minimum = 0; $numHolidayOp.Maximum = 100
-    $numHolidayOp.Value = [Math]::Max(0, [Math]::Min(100, $current.holidayBarOpacity))
-    $dlg.Controls.Add($numHolidayOp)
-    $lblHolidayOp = New-Object System.Windows.Forms.Label
-    $lblHolidayOp.Text = "%"
-    $lblHolidayOp.Location = New-Object System.Drawing.Point(323, 505)
-    $lblHolidayOp.Size = New-Object System.Drawing.Size(42, 24)
-    $dlg.Controls.Add($lblHolidayOp)
-
-    $holidayHint = New-Object System.Windows.Forms.Label
-    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期與節日名稱;底色為同色,不透明度以右側 % 欄位調整。"
-    $holidayHint.Location = New-Object System.Drawing.Point(15, 536)
-    $holidayHint.Size = New-Object System.Drawing.Size(350, 34)
-    $holidayHint.ForeColor = [System.Drawing.Color]::Gray
-    $dlg.Controls.Add($holidayHint)
-
-    $doneRow = Add-ColorRow $dlg "已完成顏色" 574 $st 'done'
-
-    $doneHint = New-Object System.Windows.Forms.Label
-    $doneHint.Text = "勾選「已完成」的行程會改以此顏色顯示,預設為灰色。"
-    $doneHint.Location = New-Object System.Drawing.Point(15, 608)
-    $doneHint.Size = New-Object System.Drawing.Size(350, 34)
-    $doneHint.ForeColor = [System.Drawing.Color]::Gray
-    $dlg.Controls.Add($doneHint)
-
     $lblLayout = New-Object System.Windows.Forms.Label
     $lblLayout.Text = "排版方式"
-    $lblLayout.Location = New-Object System.Drawing.Point(15, 652)
+    $lblLayout.Location = New-Object System.Drawing.Point(15, 400)
     $lblLayout.Size = New-Object System.Drawing.Size(90, 24)
     $dlg.Controls.Add($lblLayout)
 
@@ -1100,7 +1053,7 @@ function Show-WallpaperSettingsDialog {
         "4. 田字 · 前月右上"
     )
     $cmbLayout = New-Object System.Windows.Forms.ComboBox
-    $cmbLayout.Location = New-Object System.Drawing.Point(110, 649)
+    $cmbLayout.Location = New-Object System.Drawing.Point(110, 397)
     $cmbLayout.Size = New-Object System.Drawing.Size(250, 24)
     $cmbLayout.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
     $cmbLayout.Items.AddRange($layoutNames)
@@ -1111,14 +1064,14 @@ function Show-WallpaperSettingsDialog {
 
     $okButton = New-Object System.Windows.Forms.Button
     $okButton.Text = "確定"
-    $okButton.Location = New-Object System.Drawing.Point(95, 694)
+    $okButton.Location = New-Object System.Drawing.Point(95, 442)
     $okButton.Size = New-Object System.Drawing.Size(90, 32)
     $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($okButton)
 
     $cancelButton = New-Object System.Windows.Forms.Button
     $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(205, 694)
+    $cancelButton.Location = New-Object System.Drawing.Point(205, 442)
     $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
     $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($cancelButton)
@@ -1130,6 +1083,8 @@ function Show-WallpaperSettingsDialog {
     $saved = $false
     if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
         $bgFinal = if ($chkTransparent.Checked) { 'transparent' } else { $st.bg }
+        # Text/focus/holiday/done colors are owned by Show-ColorSettingsDialog; carry the
+        # loaded values through unchanged so saving this dialog never disturbs them.
         $newSettings = [PSCustomObject]@{
             scalePercent    = [int]$numScale.Value
             hAnchor         = $hCodes[$cmbH.SelectedIndex]
@@ -1137,12 +1092,12 @@ function Show-WallpaperSettingsDialog {
             offsetX         = [int]$numOX.Value
             offsetY         = [int]$numOY.Value
             backgroundColor = $bgFinal
-            textColor       = $st.text
-            focusColor      = $st.focus
-            focusBarOpacity = [int]$numFocusOp.Value
-            holidayColor    = $st.holiday
-            holidayBarOpacity = [int]$numHolidayOp.Value
-            doneColor       = $st.done
+            textColor       = $current.textColor
+            focusColor      = $current.focusColor
+            focusBarOpacity = $current.focusBarOpacity
+            holidayColor    = $current.holidayColor
+            holidayBarOpacity = $current.holidayBarOpacity
+            doneColor       = $current.doneColor
             layoutMode      = ($cmbLayout.SelectedIndex + 1)
         }
         Save-Settings $newSettings
@@ -1159,6 +1114,130 @@ function Show-WallpaperSettingsDialog {
             [System.Windows.Forms.MessageBox]::Show("套用背景圖片失敗: $_", "錯誤") | Out-Null
         }
 
+        $saved = $true
+    }
+    $dlg.Dispose()
+    return $saved
+}
+
+# Modal dialog to edit the render colors split out of 桌布設定: month/year + day-number text,
+# today's focus color (+ highlight-bar opacity), holidays'/weekends' focus color (+ opacity),
+# and the completed-event color. Size/position/background/layout are owned by
+# Show-WallpaperSettingsDialog; those loaded fields are carried through unchanged on save.
+# Returns $true if saved.
+function Show-ColorSettingsDialog {
+    $current = Load-Settings
+
+    # Working color state, mutated by the Add-ColorRow 選色 closures.
+    $st = @{
+        text    = $current.textColor
+        focus   = $current.focusColor
+        holiday = $current.holidayColor
+        done    = $current.doneColor
+    }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "顏色設定"
+    $dlg.Size = New-Object System.Drawing.Size(380, 382)
+    $dlg.StartPosition = 'CenterScreen'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+    $dlg.BackColor = [System.Drawing.Color]::White
+
+    $textRow  = Add-ColorRow $dlg "日期/月份文字" 20 $st 'text'
+    $focusRow = Add-ColorRow $dlg "當日焦點顏色" 58 $st 'focus'
+
+    # Opacity of today's highlight bar (the "底色" behind the day number). The number
+    # itself stays opaque; only the bar reuses focusColor at this 0-100 % alpha.
+    $numFocusOp = New-Object System.Windows.Forms.NumericUpDown
+    $numFocusOp.Location = New-Object System.Drawing.Point(275, 58)
+    $numFocusOp.Size = New-Object System.Drawing.Size(48, 24)
+    $numFocusOp.Minimum = 0; $numFocusOp.Maximum = 100
+    $numFocusOp.Value = [Math]::Max(0, [Math]::Min(100, $current.focusBarOpacity))
+    $dlg.Controls.Add($numFocusOp)
+    $lblFocusOp = New-Object System.Windows.Forms.Label
+    $lblFocusOp.Text = "%"
+    $lblFocusOp.Location = New-Object System.Drawing.Point(323, 61)
+    $lblFocusOp.Size = New-Object System.Drawing.Size(42, 24)
+    $dlg.Controls.Add($lblFocusOp)
+
+    $focusHint = New-Object System.Windows.Forms.Label
+    $focusHint.Text = "當日焦點色用於當天日期文字;當天底色為同色,不透明度以右側 % 欄位調整。"
+    $focusHint.Location = New-Object System.Drawing.Point(15, 92)
+    $focusHint.Size = New-Object System.Drawing.Size(350, 34)
+    $focusHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($focusHint)
+
+    $holidayRow = Add-ColorRow $dlg "假日焦點顏色" 130 $st 'holiday'
+
+    $numHolidayOp = New-Object System.Windows.Forms.NumericUpDown
+    $numHolidayOp.Location = New-Object System.Drawing.Point(275, 130)
+    $numHolidayOp.Size = New-Object System.Drawing.Size(48, 24)
+    $numHolidayOp.Minimum = 0; $numHolidayOp.Maximum = 100
+    $numHolidayOp.Value = [Math]::Max(0, [Math]::Min(100, $current.holidayBarOpacity))
+    $dlg.Controls.Add($numHolidayOp)
+    $lblHolidayOp = New-Object System.Windows.Forms.Label
+    $lblHolidayOp.Text = "%"
+    $lblHolidayOp.Location = New-Object System.Drawing.Point(323, 133)
+    $lblHolidayOp.Size = New-Object System.Drawing.Size(42, 24)
+    $dlg.Controls.Add($lblHolidayOp)
+
+    $holidayHint = New-Object System.Windows.Forms.Label
+    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期與節日名稱;底色為同色,不透明度以右側 % 欄位調整。"
+    $holidayHint.Location = New-Object System.Drawing.Point(15, 164)
+    $holidayHint.Size = New-Object System.Drawing.Size(350, 34)
+    $holidayHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($holidayHint)
+
+    $doneRow = Add-ColorRow $dlg "已完成顏色" 202 $st 'done'
+
+    $doneHint = New-Object System.Windows.Forms.Label
+    $doneHint.Text = "勾選「已完成」的行程會改以此顏色顯示,預設為灰色。"
+    $doneHint.Location = New-Object System.Drawing.Point(15, 236)
+    $doneHint.Size = New-Object System.Drawing.Size(350, 34)
+    $doneHint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($doneHint)
+
+    $okButton = New-Object System.Windows.Forms.Button
+    $okButton.Text = "確定"
+    $okButton.Location = New-Object System.Drawing.Point(95, 284)
+    $okButton.Size = New-Object System.Drawing.Size(90, 32)
+    $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($okButton)
+
+    $cancelButton = New-Object System.Windows.Forms.Button
+    $cancelButton.Text = "取消"
+    $cancelButton.Location = New-Object System.Drawing.Point(205, 284)
+    $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
+    $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($cancelButton)
+
+    $dlg.AcceptButton = $okButton
+    $dlg.CancelButton = $cancelButton
+
+    $result = $dlg.ShowDialog()
+    $saved = $false
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+        # Size/position/background/layout belong to Show-WallpaperSettingsDialog; carry the
+        # loaded values through unchanged so saving colors never disturbs them.
+        $newSettings = [PSCustomObject]@{
+            scalePercent    = $current.scalePercent
+            hAnchor         = $current.hAnchor
+            vAnchor         = $current.vAnchor
+            offsetX         = $current.offsetX
+            offsetY         = $current.offsetY
+            backgroundColor = $current.backgroundColor
+            textColor       = $st.text
+            focusColor      = $st.focus
+            focusBarOpacity = [int]$numFocusOp.Value
+            holidayColor    = $st.holiday
+            holidayBarOpacity = [int]$numHolidayOp.Value
+            doneColor       = $st.done
+            layoutMode      = $current.layoutMode
+        }
+        Save-Settings $newSettings
         $saved = $true
     }
     $dlg.Dispose()
@@ -1683,6 +1762,14 @@ $wallpaperSettingsButton.Add_Click({
     # Settings affect the current wallpaper regardless of the selected date, so
     # refresh against today (which always falls in the rendered three-month window).
     if (Show-WallpaperSettingsDialog) {
+        Invoke-WallpaperRefresh (Get-Date)
+    }
+})
+
+$colorSettingsButton.Add_Click({
+    # Colors affect the whole wallpaper, so refresh against today (always inside the
+    # rendered three-month window) just like 桌布設定.
+    if (Show-ColorSettingsDialog) {
         Invoke-WallpaperRefresh (Get-Date)
     }
 })
