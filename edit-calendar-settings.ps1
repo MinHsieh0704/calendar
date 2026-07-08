@@ -618,7 +618,7 @@ $script:CurrentMonthDayColors = Load-DayColors $script:SelectedDate
 $script:FixedSchedules = Load-FixedSchedules
 $script:SelectedEventColor = "#4DABF7"  # default color used for newly added events
 $script:DefaultDayBgColor  = "#FFF3B0"  # picker seed when the selected day has no color yet
-$script:SuppressDayBgOpacity = $false   # guards the per-day opacity ValueChanged during programmatic refresh
+$script:DayBgPickedColor   = $script:DefaultDayBgColor  # RGB staged by 選色, committed to the day on 設定
 
 # ------------------------------------------------------------------
 # Main dialog
@@ -668,42 +668,38 @@ $fixedSchedButton.Location = New-Object System.Drawing.Point(14, 58)
 $fixedSchedButton.Size = New-Object System.Drawing.Size(152, 30)
 $grpSettings.Controls.Add($fixedSchedButton)
 
-# --- Right column, group 2: per-day background color for the selected date. ---
+# --- Right column, group 2: per-day background color for the selected date. Three rows:
+# (選色 picks an RGB into the swatch preview) / (不透明度 stages an opacity) / (設定 commits
+# both + renders, 清除 removes). 選色 and 不透明度 stay local — only 設定/清除 save & render. ---
 $grpDayBg = New-Object System.Windows.Forms.GroupBox
 $grpDayBg.Text = "此日背景色"
 $grpDayBg.Location = New-Object System.Drawing.Point(256, 112)
-$grpDayBg.Size = New-Object System.Drawing.Size(180, 112)
+$grpDayBg.Size = New-Object System.Drawing.Size(180, 120)
 $form.Controls.Add($grpDayBg)
 
+# Row 1: swatch preview + 選色 (color picker, same as the other 選色 buttons).
 $dayBgSwatch = New-Object System.Windows.Forms.Panel
-$dayBgSwatch.Location = New-Object System.Drawing.Point(14, 28)
+$dayBgSwatch.Location = New-Object System.Drawing.Point(14, 26)
 $dayBgSwatch.Size = New-Object System.Drawing.Size(28, 26)
 $dayBgSwatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $grpDayBg.Controls.Add($dayBgSwatch)
 
-$dayBgSetButton = New-Object System.Windows.Forms.Button
-$dayBgSetButton.Text = "設定"
-$dayBgSetButton.Location = New-Object System.Drawing.Point(48, 27)
-$dayBgSetButton.Size = New-Object System.Drawing.Size(56, 28)
-$grpDayBg.Controls.Add($dayBgSetButton)
+$dayBgPickButton = New-Object System.Windows.Forms.Button
+$dayBgPickButton.Text = "選色"
+$dayBgPickButton.Location = New-Object System.Drawing.Point(50, 25)
+$dayBgPickButton.Size = New-Object System.Drawing.Size(60, 28)
+$grpDayBg.Controls.Add($dayBgPickButton)
 
-$dayBgClearButton = New-Object System.Windows.Forms.Button
-$dayBgClearButton.Text = "清除"
-$dayBgClearButton.Location = New-Object System.Drawing.Point(108, 27)
-$dayBgClearButton.Size = New-Object System.Drawing.Size(56, 28)
-$grpDayBg.Controls.Add($dayBgClearButton)
-
-# Opacity (0-100 %) for the per-day background fill, folded into the AA of #AARRGGBB.
-# Changing it live-updates the selected day's saved color; the ValueChanged handler is
-# guarded so programmatic refreshes (Refresh-DayBgSwatch) don't re-save.
+# Row 2: opacity (0-100 %) folded into the AA of #AARRGGBB at apply time. Adjusting it does
+# not save or render — the staged value is only committed when 設定 is pressed.
 $dayBgOpacityLabel = New-Object System.Windows.Forms.Label
 $dayBgOpacityLabel.Text = "不透明度"
-$dayBgOpacityLabel.Location = New-Object System.Drawing.Point(14, 68)
+$dayBgOpacityLabel.Location = New-Object System.Drawing.Point(14, 62)
 $dayBgOpacityLabel.Size = New-Object System.Drawing.Size(66, 22)
 $grpDayBg.Controls.Add($dayBgOpacityLabel)
 
 $dayBgOpacity = New-Object System.Windows.Forms.NumericUpDown
-$dayBgOpacity.Location = New-Object System.Drawing.Point(82, 66)
+$dayBgOpacity.Location = New-Object System.Drawing.Point(82, 60)
 $dayBgOpacity.Size = New-Object System.Drawing.Size(52, 24)
 $dayBgOpacity.Minimum = 0
 $dayBgOpacity.Maximum = 100
@@ -712,9 +708,23 @@ $grpDayBg.Controls.Add($dayBgOpacity)
 
 $dayBgPctLabel = New-Object System.Windows.Forms.Label
 $dayBgPctLabel.Text = "%"
-$dayBgPctLabel.Location = New-Object System.Drawing.Point(138, 68)
+$dayBgPctLabel.Location = New-Object System.Drawing.Point(138, 62)
 $dayBgPctLabel.Size = New-Object System.Drawing.Size(20, 22)
 $grpDayBg.Controls.Add($dayBgPctLabel)
+
+# Row 3: 設定 commits the staged color + opacity (the only action here that renders);
+# 清除 (moved beside it) removes the day's color.
+$dayBgApplyButton = New-Object System.Windows.Forms.Button
+$dayBgApplyButton.Text = "設定"
+$dayBgApplyButton.Location = New-Object System.Drawing.Point(14, 88)
+$dayBgApplyButton.Size = New-Object System.Drawing.Size(70, 28)
+$grpDayBg.Controls.Add($dayBgApplyButton)
+
+$dayBgClearButton = New-Object System.Windows.Forms.Button
+$dayBgClearButton.Text = "清除"
+$dayBgClearButton.Location = New-Object System.Drawing.Point(90, 88)
+$dayBgClearButton.Size = New-Object System.Drawing.Size(70, 28)
+$grpDayBg.Controls.Add($dayBgClearButton)
 
 # --- Events area (full width, below the calendar / right-hand groups) ---
 $dateLabel = New-Object System.Windows.Forms.Label
@@ -820,16 +830,17 @@ function Refresh-EventsList {
 # RGB (a WinForms Panel can't render partial alpha); the opacity is shown by the numeric.
 function Refresh-DayBgSwatch {
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
-    $script:SuppressDayBgOpacity = $true
     if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) {
         $c = Convert-HexToColor $script:CurrentMonthDayColors[$dateKey]
         $dayBgSwatch.BackColor = [System.Drawing.Color]::FromArgb(255, $c.R, $c.G, $c.B)
         $dayBgOpacity.Value = [Math]::Max(0, [Math]::Min(100, (Get-HexOpacityPercent $script:CurrentMonthDayColors[$dateKey])))
+        # Stage the saved RGB so adjusting 不透明度 and pressing 設定 re-applies the same color.
+        $script:DayBgPickedColor = "#{0:X2}{1:X2}{2:X2}" -f $c.R, $c.G, $c.B
     } else {
         $dayBgSwatch.BackColor = [System.Drawing.SystemColors]::Control
-        # No color for this day: leave the numeric as-is so it seeds the next 設定.
+        # No color for this day: keep the last-picked color staged (defaults to DefaultDayBgColor)
+        # so 選色 seeds sensibly; leave the numeric as-is so it seeds the next 設定.
     }
-    $script:SuppressDayBgOpacity = $false
 }
 
 # Build a "label + swatch + 選色 button" row wired to a ColorDialog; returns the swatch/button
@@ -1968,31 +1979,28 @@ $addButton.Add_Click({
     Invoke-WallpaperRefresh $script:SelectedDate
 })
 
-$dayBgSetButton.Add_Click({
-    $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
-    $seed = if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) { $script:CurrentMonthDayColors[$dateKey] } else { $script:DefaultDayBgColor }
+# 選色: pick the day's background RGB into the swatch preview only — the choice (and the
+# opacity numeric) are not saved or rendered until 設定 is pressed.
+$dayBgPickButton.Add_Click({
     $cd = New-Object System.Windows.Forms.ColorDialog
-    $cd.Color = Convert-HexToColor $seed
+    $cd.Color = Convert-HexToColor $script:DayBgPickedColor
     $cd.FullOpen = $true
     if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        # ColorDialog only returns RGB; fold in the opacity numeric to store #AARRGGBB.
-        $script:CurrentMonthDayColors[$dateKey] = Format-ArgbHex $cd.Color ([int]$dayBgOpacity.Value)
-        Save-DayColors $script:SelectedDate $script:CurrentMonthDayColors
-        Refresh-DayBgSwatch
-        Invoke-WallpaperRefresh $script:SelectedDate
+        $script:DayBgPickedColor = "#{0:X2}{1:X2}{2:X2}" -f $cd.Color.R, $cd.Color.G, $cd.Color.B
+        $dayBgSwatch.BackColor = [System.Drawing.Color]::FromArgb(255, $cd.Color.R, $cd.Color.G, $cd.Color.B)
     }
 })
 
-# Live-adjust the selected day's background opacity without re-picking its color.
-$dayBgOpacity.Add_ValueChanged({
-    if ($script:SuppressDayBgOpacity) { return }
+# 設定: commit the staged color + opacity for the selected day, then save and render. This is
+# the only per-day-background action that renders (選色 and 不透明度 stay local until now).
+$dayBgApplyButton.Add_Click({
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
-    if ($script:CurrentMonthDayColors.ContainsKey($dateKey)) {
-        $c = Convert-HexToColor $script:CurrentMonthDayColors[$dateKey]
-        $script:CurrentMonthDayColors[$dateKey] = Format-ArgbHex $c ([int]$dayBgOpacity.Value)
-        Save-DayColors $script:SelectedDate $script:CurrentMonthDayColors
-        Invoke-WallpaperRefresh $script:SelectedDate
-    }
+    # ColorDialog only returns RGB; fold in the opacity numeric to store #AARRGGBB.
+    $c = Convert-HexToColor $script:DayBgPickedColor
+    $script:CurrentMonthDayColors[$dateKey] = Format-ArgbHex $c ([int]$dayBgOpacity.Value)
+    Save-DayColors $script:SelectedDate $script:CurrentMonthDayColors
+    Refresh-DayBgSwatch
+    Invoke-WallpaperRefresh $script:SelectedDate
 })
 
 $dayBgClearButton.Add_Click({
