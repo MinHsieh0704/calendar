@@ -414,10 +414,13 @@ function Get-DefaultSettings {
         offsetX         = 0        # pixels, added after anchoring
         offsetY         = 0        # pixels, added after anchoring
         backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
-        textColor       = '#FFFFFF'     # month/year title + day numbers
-        focusColor      = '#FF4500'     # today's day number (opaque); highlight bar reuses this color at focusBarOpacity
+        titleColor      = '#FFFFFF'     # 月份標題（當月明亮；鄰月以 130/255 alpha 淡化）
+        weekColor       = '#FFFFFF'     # 週標題列（日 一 二 …）
+        textColor       = '#FFFFFF'     # 平日（非假日）的日期數字
+        holidayTextColor = '#FFFFFF'    # 假日/週末的日期數字（預設白色＝同平日，避免與紅色高亮條同色看不見；可另設）
+        focusColor      = '#FF4500'     # 今天的高亮底色條（bar reuses this color at focusBarOpacity）
         focusBarOpacity = 100           # 0-100; opacity % of today's highlight bar (100 = opaque)
-        holidayColor    = '#E53935'     # holidays/weekends: day number + name label (opaque); highlight bar reuses this at holidayBarOpacity
+        holidayColor    = '#E53935'     # 假日高亮底色條 + 節日名稱（bar reuses this at holidayBarOpacity）
         holidayBarOpacity = 100         # 0-100; opacity % of the holiday/weekend highlight bar (100 = opaque)
         doneColor       = '#9E9E9E'     # completed (done=true) events are drawn in this color instead of their own
         layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see the layout block)
@@ -459,6 +462,18 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'textColor') -and (Test-HexColor ([string]$raw.textColor))) {
         $tc = [string]$raw.textColor
     }
+    $titc = $d.titleColor
+    if (($raw.PSObject.Properties.Name -contains 'titleColor') -and (Test-HexColor ([string]$raw.titleColor))) {
+        $titc = [string]$raw.titleColor
+    }
+    $wkc = $d.weekColor
+    if (($raw.PSObject.Properties.Name -contains 'weekColor') -and (Test-HexColor ([string]$raw.weekColor))) {
+        $wkc = [string]$raw.weekColor
+    }
+    $htc = $d.holidayTextColor
+    if (($raw.PSObject.Properties.Name -contains 'holidayTextColor') -and (Test-HexColor ([string]$raw.holidayTextColor))) {
+        $htc = [string]$raw.holidayTextColor
+    }
     $fc = $d.focusColor
     if (($raw.PSObject.Properties.Name -contains 'focusColor') -and (Test-HexColor ([string]$raw.focusColor))) {
         $fc = [string]$raw.focusColor
@@ -495,7 +510,10 @@ function Normalize-Settings($raw) {
         offsetX         = $ox
         offsetY         = $oy
         backgroundColor = $bg
+        titleColor      = $titc
+        weekColor       = $wkc
         textColor       = $tc
+        holidayTextColor = $htc
         focusColor      = $fc
         focusBarOpacity = $fbo
         holidayColor    = $hc
@@ -595,18 +613,22 @@ if ($settings.backgroundColor -eq 'transparent') {
 # Fonts and per-cell spacing are defined in the layout block below, once the
 # canvas size is known.
 
-# Title + day-number text use the configurable text color; the weekday header
-# (日 一 二 …) and the "+N 項" overflow line keep a fixed muted gray.
+# Ordinary (non-holiday) day numbers use the configurable weekday text color. The
+# month title, the weekday header row (日 一 二 …), and the holiday-day numbers each
+# get their own configurable color.
 $brushText  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.textColor))
-$brushGray  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.textColor))
+# Weekday header row (日 一 二 …).
+$brushWeek  = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.weekColor))
+# Holiday / weekend day numbers (today's number keeps the ordinary weekday color).
+$brushHolidayText = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.holidayTextColor))
 
-# The previous/next months flanking the current month get only their TITLE drawn
-# in this dimmed color - the text color at reduced alpha (130/255), a muted "gray"
-# that reads over either a solid fill or the background photo - as a subtle cue.
-# Their day cells (events, holidays, weekends) are drawn at full strength, exactly
-# like the current month.
-$textColorObj = Convert-HexToColor $settings.textColor
-$brushDim = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(130, $textColorObj.R, $textColorObj.G, $textColorObj.B))
+# Month/year title. The current month is drawn bright ($brushTitle); the neighbouring
+# months' titles are dimmed - the title color at reduced alpha (130/255), a muted tint
+# that reads over either a solid fill or the background photo - as a subtle cue. Their
+# day cells (events, holidays, weekends) are drawn at full strength, like the current month.
+$brushTitle = New-Object System.Drawing.SolidBrush((Convert-HexToColor $settings.titleColor))
+$titleColorObj = Convert-HexToColor $settings.titleColor
+$brushTitleDim = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(130, $titleColorObj.R, $titleColorObj.G, $titleColorObj.B))
 
 # Today's focus color: drawn opaque for the day number, and reused for the highlight
 # bar behind it at the configurable focusBarOpacity (0-100 %; 100 = opaque). The alpha
@@ -622,8 +644,9 @@ $focusBarAlpha = [int][math]::Round($settings.focusBarOpacity / 100 * 255)
 $todayHighlightColor = [System.Drawing.Color]::FromArgb($focusBarAlpha, $focusColor.R, $focusColor.G, $focusColor.B)
 $brushTodayHighlight = New-Object System.Drawing.SolidBrush($todayHighlightColor)
 
-# Holiday focus color: the day number + name label are drawn opaque; the highlight bar
-# behind the number reuses it at the configurable holidayBarOpacity, mirroring today.
+# Holiday focus color: the holiday NAME label is drawn opaque in it, and the highlight bar
+# behind the day number reuses it at the configurable holidayBarOpacity, mirroring today.
+# (The holiday day NUMBER itself uses the separate holidayTextColor / $brushHolidayText.)
 $holidayColor = Convert-HexToColor $settings.holidayColor
 $brushHoliday = New-Object System.Drawing.SolidBrush($holidayColor)
 $holidayBarAlpha = [int][math]::Round($settings.holidayBarOpacity / 100 * 255)
@@ -793,12 +816,12 @@ function Draw-Month {
     # (e.g. "8月1日"), whereas "%M" is the numeric month. The current month's title is
     # bright; the neighbouring months' titles are dimmed as a subtle cue.
     $titleText = "{0:yyyy} 年 {0:%M} 月" -f $mDate
-    $titleBrush = if ($isFocus) { $brushText } else { $brushDim }
+    $titleBrush = if ($isFocus) { $brushTitle } else { $brushTitleDim }
     $graphics.DrawString($titleText, $fontTitle, $titleBrush, $px, $py)
 
     # Weekday header row (日 一 二 …).
     for ($c = 0; $c -lt 7; $c++) {
-        $graphics.DrawString($weekdays[$c], $fontHeader, $brushGray, ($px + $c * $cellW + 6), ($py + $titleAreaH))
+        $graphics.DrawString($weekdays[$c], $fontHeader, $brushWeek, ($px + $c * $cellW + 6), ($py + $titleAreaH))
     }
 
     for ($day = 1; $day -le $daysInMonth; $day++) {
@@ -851,7 +874,7 @@ function Draw-Month {
             $useFont = $fontDayToday; $useBrush = $brushText
             $graphics.FillRectangle($brushTodayHighlight, $x + 1, $y + 1, $cellW - 2, $barH - 2)
         } elseif ($isHolidayDay) {
-            $useFont = $fontDayHoliday; $useBrush = $brushText
+            $useFont = $fontDayHoliday; $useBrush = $brushHolidayText
             $graphics.FillRectangle($brushHolidayHighlight, $x + 1, $y + 1, $cellW - 2, $barH - 2)
         } else {
             $useFont = $fontDay; $useBrush = $brushText

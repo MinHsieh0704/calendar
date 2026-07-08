@@ -476,10 +476,13 @@ function Get-DefaultSettings {
         offsetX         = 0        # pixels, added after anchoring
         offsetY         = 0        # pixels, added after anchoring
         backgroundColor = 'transparent' # 'transparent' = composite over the background photo; or #RRGGBB solid fill
-        textColor       = '#FFFFFF'     # month/year title + day numbers
-        focusColor      = '#FF4500'     # today's day number (opaque); highlight bar reuses this color at focusBarOpacity
+        titleColor      = '#FFFFFF'     # 月份標題（當月明亮；鄰月以 130/255 alpha 淡化）
+        weekColor       = '#FFFFFF'     # 週標題列（日 一 二 …）
+        textColor       = '#FFFFFF'     # 平日（非假日）的日期數字
+        holidayTextColor = '#FFFFFF'    # 假日/週末的日期數字（預設白色＝同平日，避免與紅色高亮條同色看不見；可另設）
+        focusColor      = '#FF4500'     # 今天的高亮底色條（bar reuses this color at focusBarOpacity）
         focusBarOpacity = 100           # 0-100; opacity % of today's highlight bar (100 = opaque)
-        holidayColor    = '#E53935'     # holidays/weekends: day number + name label (opaque); highlight bar reuses this at holidayBarOpacity
+        holidayColor    = '#E53935'     # 假日高亮底色條 + 節日名稱（bar reuses this at holidayBarOpacity）
         holidayBarOpacity = 100         # 0-100; opacity % of the holiday/weekend highlight bar (100 = opaque)
         doneColor       = '#9E9E9E'     # completed (done=true) events are drawn in this color instead of their own
         layoutMode      = 1             # 1-4 = 2x2 grid arrangements (see render script)
@@ -521,6 +524,18 @@ function Normalize-Settings($raw) {
     if (($raw.PSObject.Properties.Name -contains 'textColor') -and (Test-HexColor ([string]$raw.textColor))) {
         $tc = [string]$raw.textColor
     }
+    $titc = $d.titleColor
+    if (($raw.PSObject.Properties.Name -contains 'titleColor') -and (Test-HexColor ([string]$raw.titleColor))) {
+        $titc = [string]$raw.titleColor
+    }
+    $wkc = $d.weekColor
+    if (($raw.PSObject.Properties.Name -contains 'weekColor') -and (Test-HexColor ([string]$raw.weekColor))) {
+        $wkc = [string]$raw.weekColor
+    }
+    $htc = $d.holidayTextColor
+    if (($raw.PSObject.Properties.Name -contains 'holidayTextColor') -and (Test-HexColor ([string]$raw.holidayTextColor))) {
+        $htc = [string]$raw.holidayTextColor
+    }
     $fc = $d.focusColor
     if (($raw.PSObject.Properties.Name -contains 'focusColor') -and (Test-HexColor ([string]$raw.focusColor))) {
         $fc = [string]$raw.focusColor
@@ -557,7 +572,10 @@ function Normalize-Settings($raw) {
         offsetX         = $ox
         offsetY         = $oy
         backgroundColor = $bg
+        titleColor      = $titc
+        weekColor       = $wkc
         textColor       = $tc
+        holidayTextColor = $htc
         focusColor      = $fc
         focusBarOpacity = $fbo
         holidayColor    = $hc
@@ -1092,7 +1110,10 @@ function Show-WallpaperSettingsDialog {
             offsetX         = [int]$numOX.Value
             offsetY         = [int]$numOY.Value
             backgroundColor = $bgFinal
+            titleColor      = $current.titleColor
+            weekColor       = $current.weekColor
             textColor       = $current.textColor
+            holidayTextColor = $current.holidayTextColor
             focusColor      = $current.focusColor
             focusBarOpacity = $current.focusBarOpacity
             holidayColor    = $current.holidayColor
@@ -1128,17 +1149,21 @@ function Show-WallpaperSettingsDialog {
 function Show-ColorSettingsDialog {
     $current = Load-Settings
 
-    # Working color state, mutated by the Add-ColorRow 選色 closures.
+    # Working color state, mutated by the Add-ColorRow 選色 closures. Seven independent
+    # colors: 月份標題 / 週標題 / 平日日期 / 假日日期 / 當日焦點條 / 假日焦點條(＋節日名稱) / 已完成。
     $st = @{
-        text    = $current.textColor
-        focus   = $current.focusColor
-        holiday = $current.holidayColor
-        done    = $current.doneColor
+        title       = $current.titleColor
+        week        = $current.weekColor
+        text        = $current.textColor
+        holidayText = $current.holidayTextColor
+        focus       = $current.focusColor
+        holiday     = $current.holidayColor
+        done        = $current.doneColor
     }
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "顏色設定"
-    $dlg.Size = New-Object System.Drawing.Size(380, 382)
+    $dlg.Size = New-Object System.Drawing.Size(392, 424)
     $dlg.StartPosition = 'CenterScreen'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -1146,70 +1171,59 @@ function Show-ColorSettingsDialog {
     $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
     $dlg.BackColor = [System.Drawing.Color]::White
 
-    $textRow  = Add-ColorRow $dlg "日期/月份文字" 20 $st 'text'
-    $focusRow = Add-ColorRow $dlg "當日焦點顏色" 58 $st 'focus'
+    $titleRow       = Add-ColorRow $dlg "月份文字"     20  $st 'title'
+    $weekRow        = Add-ColorRow $dlg "週文字"       58  $st 'week'
+    $textRow        = Add-ColorRow $dlg "平日日期文字" 96  $st 'text'
+    $holidayTextRow = Add-ColorRow $dlg "假日日期文字" 134 $st 'holidayText'
+    $focusRow       = Add-ColorRow $dlg "當日焦點顏色" 172 $st 'focus'
 
     # Opacity of today's highlight bar (the "底色" behind the day number). The number
-    # itself stays opaque; only the bar reuses focusColor at this 0-100 % alpha.
+    # itself keeps its own color; only the bar reuses focusColor at this 0-100 % alpha.
     $numFocusOp = New-Object System.Windows.Forms.NumericUpDown
-    $numFocusOp.Location = New-Object System.Drawing.Point(275, 58)
+    $numFocusOp.Location = New-Object System.Drawing.Point(283, 172)
     $numFocusOp.Size = New-Object System.Drawing.Size(48, 24)
     $numFocusOp.Minimum = 0; $numFocusOp.Maximum = 100
     $numFocusOp.Value = [Math]::Max(0, [Math]::Min(100, $current.focusBarOpacity))
     $dlg.Controls.Add($numFocusOp)
     $lblFocusOp = New-Object System.Windows.Forms.Label
     $lblFocusOp.Text = "%"
-    $lblFocusOp.Location = New-Object System.Drawing.Point(323, 61)
-    $lblFocusOp.Size = New-Object System.Drawing.Size(42, 24)
+    $lblFocusOp.Location = New-Object System.Drawing.Point(333, 175)
+    $lblFocusOp.Size = New-Object System.Drawing.Size(24, 24)
     $dlg.Controls.Add($lblFocusOp)
 
-    $focusHint = New-Object System.Windows.Forms.Label
-    $focusHint.Text = "當日焦點色用於當天日期文字；當天底色為同色，不透明度以右側 % 欄位調整。"
-    $focusHint.Location = New-Object System.Drawing.Point(15, 92)
-    $focusHint.Size = New-Object System.Drawing.Size(350, 34)
-    $focusHint.ForeColor = [System.Drawing.Color]::Gray
-    $dlg.Controls.Add($focusHint)
-
-    $holidayRow = Add-ColorRow $dlg "假日焦點顏色" 130 $st 'holiday'
+    $holidayRow = Add-ColorRow $dlg "假日焦點顏色" 210 $st 'holiday'
 
     $numHolidayOp = New-Object System.Windows.Forms.NumericUpDown
-    $numHolidayOp.Location = New-Object System.Drawing.Point(275, 130)
+    $numHolidayOp.Location = New-Object System.Drawing.Point(283, 210)
     $numHolidayOp.Size = New-Object System.Drawing.Size(48, 24)
     $numHolidayOp.Minimum = 0; $numHolidayOp.Maximum = 100
     $numHolidayOp.Value = [Math]::Max(0, [Math]::Min(100, $current.holidayBarOpacity))
     $dlg.Controls.Add($numHolidayOp)
     $lblHolidayOp = New-Object System.Windows.Forms.Label
     $lblHolidayOp.Text = "%"
-    $lblHolidayOp.Location = New-Object System.Drawing.Point(323, 133)
-    $lblHolidayOp.Size = New-Object System.Drawing.Size(42, 24)
+    $lblHolidayOp.Location = New-Object System.Drawing.Point(333, 213)
+    $lblHolidayOp.Size = New-Object System.Drawing.Size(24, 24)
     $dlg.Controls.Add($lblHolidayOp)
 
-    $holidayHint = New-Object System.Windows.Forms.Label
-    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期與節日名稱；底色為同色，不透明度以右側 % 欄位調整。"
-    $holidayHint.Location = New-Object System.Drawing.Point(15, 164)
-    $holidayHint.Size = New-Object System.Drawing.Size(350, 34)
-    $holidayHint.ForeColor = [System.Drawing.Color]::Gray
-    $dlg.Controls.Add($holidayHint)
+    $doneRow = Add-ColorRow $dlg "已完成顏色" 248 $st 'done'
 
-    $doneRow = Add-ColorRow $dlg "已完成顏色" 202 $st 'done'
-
-    $doneHint = New-Object System.Windows.Forms.Label
-    $doneHint.Text = "勾選「已完成」的行程會改以此顏色顯示，預設為灰色。"
-    $doneHint.Location = New-Object System.Drawing.Point(15, 236)
-    $doneHint.Size = New-Object System.Drawing.Size(350, 34)
-    $doneHint.ForeColor = [System.Drawing.Color]::Gray
-    $dlg.Controls.Add($doneHint)
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = "焦點顏色為日期底色的高亮條，右側 % 為不透明度；假日焦點色同時用於節日名稱文字。已完成行程改以「已完成顏色」顯示。"
+    $hint.Location = New-Object System.Drawing.Point(15, 286)
+    $hint.Size = New-Object System.Drawing.Size(360, 48)
+    $hint.ForeColor = [System.Drawing.Color]::Gray
+    $dlg.Controls.Add($hint)
 
     $okButton = New-Object System.Windows.Forms.Button
     $okButton.Text = "確定"
-    $okButton.Location = New-Object System.Drawing.Point(95, 284)
+    $okButton.Location = New-Object System.Drawing.Point(100, 340)
     $okButton.Size = New-Object System.Drawing.Size(90, 32)
     $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($okButton)
 
     $cancelButton = New-Object System.Windows.Forms.Button
     $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(205, 284)
+    $cancelButton.Location = New-Object System.Drawing.Point(200, 340)
     $cancelButton.Size = New-Object System.Drawing.Size(90, 32)
     $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($cancelButton)
@@ -1229,7 +1243,10 @@ function Show-ColorSettingsDialog {
             offsetX         = $current.offsetX
             offsetY         = $current.offsetY
             backgroundColor = $current.backgroundColor
+            titleColor      = $st.title
+            weekColor       = $st.week
             textColor       = $st.text
+            holidayTextColor = $st.holidayText
             focusColor      = $st.focus
             focusBarOpacity = [int]$numFocusOp.Value
             holidayColor    = $st.holiday
