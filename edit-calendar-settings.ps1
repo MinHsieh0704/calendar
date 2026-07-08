@@ -59,7 +59,7 @@ if ($HideConsole) {
 # the sole notification for such failures. In-dialog errors keep their own
 # MessageBox handling below. Only terminating errors trigger this.
 trap {
-    [System.Windows.Forms.MessageBox]::Show("設定視窗發生錯誤:`n`n$_", "桌面月曆", 'OK', 'Error') | Out-Null
+    [System.Windows.Forms.MessageBox]::Show("設定視窗發生錯誤：`n`n$_", "桌面月曆", 'OK', 'Error') | Out-Null
     exit 1
 }
 
@@ -132,7 +132,7 @@ function Save-MonthEvents([DateTime]$date, $table) {
     try {
         $table | ConvertTo-Json -Depth 5 | Set-Content -Path $path -Encoding UTF8
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("儲存行程失敗: $_", "錯誤") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("儲存行程失敗： $_", "錯誤") | Out-Null
     }
 }
 
@@ -174,7 +174,7 @@ function Save-DayColors([DateTime]$date, $table) {
         }
         $table | ConvertTo-Json -Depth 5 | Set-Content -Path $path -Encoding UTF8
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("儲存每日背景色失敗: $_", "錯誤") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("儲存每日背景色失敗： $_", "錯誤") | Out-Null
     }
 }
 
@@ -350,7 +350,7 @@ function Save-FixedSchedules($list) {
         if ($arr.Count -eq 1) { $json = "[$json]" }
         Set-Content -Path $path -Value $json -Encoding UTF8
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("儲存固定排程失敗: $_", "錯誤") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("儲存固定排程失敗： $_", "錯誤") | Out-Null
     }
 }
 
@@ -584,7 +584,7 @@ function Save-Settings($settings) {
     try {
         $settings | ConvertTo-Json | Set-Content -Path $SettingsPath -Encoding UTF8
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("儲存桌布設定失敗: $_", "錯誤") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("儲存桌布設定失敗： $_", "錯誤") | Out-Null
     }
 }
 
@@ -708,7 +708,7 @@ $form.Controls.Add($dateLabel)
 # Discoverability hint: fixed-schedule occurrences show here as "[固定]"; double-clicking one
 # toggles just this date's done state (the rest of the recurrence is unaffected).
 $eventsHint = New-Object System.Windows.Forms.Label
-$eventsHint.Text = "本日行程（[固定] 為固定排程,雙擊可編輯本日已完成）"
+$eventsHint.Text = "本日行程（[固定] 為固定排程，雙擊可編輯本日已完成）"
 $eventsHint.Location = New-Object System.Drawing.Point(12, 262)
 $eventsHint.Size = New-Object System.Drawing.Size(424, 18)
 $eventsHint.ForeColor = [System.Drawing.Color]::Gray
@@ -779,7 +779,7 @@ $form.Controls.Add($deleteButton)
 function Refresh-EventsList {
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
     $dayName = (Get-Culture).DateTimeFormat.GetAbbreviatedDayName($script:SelectedDate.DayOfWeek)
-    $dateLabel.Text = "選取日期: {0:yyyy/MM/dd} ({1})" -f $script:SelectedDate, $dayName
+    $dateLabel.Text = "選取日期：{0:yyyy/MM/dd}（{1}）" -f $script:SelectedDate, $dayName
 
     $listBox.Items.Clear()
     # Fixed-schedule occurrences for this date first (matching the render order, where fixed
@@ -872,7 +872,7 @@ function Show-WallpaperSettingsDialog {
     }
 
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "桌布設定 (尺寸/位置/背景)"
+    $dlg.Text = "桌布設定（尺寸/位置/背景）"
     $dlg.Size = New-Object System.Drawing.Size(380, 540)
     $dlg.StartPosition = 'CenterScreen'
     $dlg.FormBorderStyle = 'FixedDialog'
@@ -960,7 +960,7 @@ function Show-WallpaperSettingsDialog {
     $dlg.Controls.Add($numOY)
 
     $hint = New-Object System.Windows.Forms.Label
-    $hint.Text = "縮放 100% 為填滿螢幕;偏移量會在對齊之後再加上。"
+    $hint.Text = "縮放 100% 為填滿螢幕；偏移量會在對齊之後再加上。"
     $hint.Location = New-Object System.Drawing.Point(15, 188)
     $hint.Size = New-Object System.Drawing.Size(345, 40)
     $hint.ForeColor = [System.Drawing.Color]::Gray
@@ -975,7 +975,7 @@ function Show-WallpaperSettingsDialog {
     $dlg.Controls.Add($lblColors)
 
     $chkTransparent = New-Object System.Windows.Forms.CheckBox
-    $chkTransparent.Text = "背景透明 (顯示下方背景圖片)"
+    $chkTransparent.Text = "背景透明（顯示下方背景圖片）"
     $chkTransparent.Location = New-Object System.Drawing.Point(15, 258)
     $chkTransparent.Size = New-Object System.Drawing.Size(345, 24)
     $chkTransparent.Checked = ($current.backgroundColor -eq 'transparent')
@@ -1032,7 +1032,7 @@ function Show-WallpaperSettingsDialog {
     $dlg.Controls.Add($btnClearImg)
 
     $imgHint = New-Object System.Windows.Forms.Label
-    $imgHint.Text = "透明背景時,月曆會疊在此圖片上;未設定則使用深色底。"
+    $imgHint.Text = "透明背景時，月曆會疊在此圖片上；未設定則使用深色底。"
     $imgHint.Location = New-Object System.Drawing.Point(15, 356)
     $imgHint.Size = New-Object System.Drawing.Size(350, 34)
     $imgHint.ForeColor = [System.Drawing.Color]::Gray
@@ -1111,7 +1111,7 @@ function Show-WallpaperSettingsDialog {
                 Copy-Item -LiteralPath $st.newImage -Destination $BaseWallpaperPath -Force
             }
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("套用背景圖片失敗: $_", "錯誤") | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("套用背景圖片失敗： $_", "錯誤") | Out-Null
         }
 
         $saved = $true
@@ -1164,7 +1164,7 @@ function Show-ColorSettingsDialog {
     $dlg.Controls.Add($lblFocusOp)
 
     $focusHint = New-Object System.Windows.Forms.Label
-    $focusHint.Text = "當日焦點色用於當天日期文字;當天底色為同色,不透明度以右側 % 欄位調整。"
+    $focusHint.Text = "當日焦點色用於當天日期文字；當天底色為同色，不透明度以右側 % 欄位調整。"
     $focusHint.Location = New-Object System.Drawing.Point(15, 92)
     $focusHint.Size = New-Object System.Drawing.Size(350, 34)
     $focusHint.ForeColor = [System.Drawing.Color]::Gray
@@ -1185,7 +1185,7 @@ function Show-ColorSettingsDialog {
     $dlg.Controls.Add($lblHolidayOp)
 
     $holidayHint = New-Object System.Windows.Forms.Label
-    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期與節日名稱;底色為同色,不透明度以右側 % 欄位調整。"
+    $holidayHint.Text = "假日焦點色用於國定假日與週末的日期與節日名稱；底色為同色，不透明度以右側 % 欄位調整。"
     $holidayHint.Location = New-Object System.Drawing.Point(15, 164)
     $holidayHint.Size = New-Object System.Drawing.Size(350, 34)
     $holidayHint.ForeColor = [System.Drawing.Color]::Gray
@@ -1194,7 +1194,7 @@ function Show-ColorSettingsDialog {
     $doneRow = Add-ColorRow $dlg "已完成顏色" 202 $st 'done'
 
     $doneHint = New-Object System.Windows.Forms.Label
-    $doneHint.Text = "勾選「已完成」的行程會改以此顏色顯示,預設為灰色。"
+    $doneHint.Text = "勾選「已完成」的行程會改以此顏色顯示，預設為灰色。"
     $doneHint.Location = New-Object System.Drawing.Point(15, 236)
     $doneHint.Size = New-Object System.Drawing.Size(350, 34)
     $doneHint.ForeColor = [System.Drawing.Color]::Gray
@@ -1568,7 +1568,7 @@ function Show-FixedScheduleEditDialog($item) {
     $dlg.Controls.Add($cmbAdj)
 
     $adjHint = New-Object System.Windows.Forms.Label
-    $adjHint.Text = "「平日」為非假日(含補班日);跨月調整會顯示在落點當月。"
+    $adjHint.Text = "「平日」為非假日（含補班日）；跨月調整會顯示在落點當月。"
     $adjHint.Location = New-Object System.Drawing.Point(15, 245)
     $adjHint.Size = New-Object System.Drawing.Size(350, 34)
     $adjHint.ForeColor = [System.Drawing.Color]::Gray
@@ -1674,7 +1674,7 @@ function Show-FixedSchedulesDialog {
     $dlg.BackColor = [System.Drawing.Color]::White
 
     $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = "獨立於一般行程的週期性排程,會顯示在每個月的對應日期。"
+    $lblHint.Text = "獨立於一般行程的週期性排程，會顯示在每個月的對應日期。"
     $lblHint.Location = New-Object System.Drawing.Point(12, 10)
     $lblHint.Size = New-Object System.Drawing.Size(440, 24)
     $lblHint.ForeColor = [System.Drawing.Color]::Gray
@@ -1793,7 +1793,7 @@ $deleteButton.Add_Click({
     }
     $sel = $listBox.Items[$listBox.SelectedIndex]
     if (($sel.PSObject.Properties.Name -contains 'isFixed') -and [bool]$sel.isFixed) {
-        [System.Windows.Forms.MessageBox]::Show("固定排程請至「固定排程…」管理;雙擊可編輯本日已完成。", "提示") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("固定排程請至「固定排程」管理；雙擊可編輯本日已完成。", "提示") | Out-Null
         return
     }
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
