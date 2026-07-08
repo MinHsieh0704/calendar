@@ -31,6 +31,12 @@ param(
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# Enable Windows visual styles so buttons/combos/group boxes pick up the OS (Win11) theme
+# for a cleaner look. Must run before any control is created; owner-draw uses GDI+ DrawString
+# and is unaffected by the text-rendering default.
+[System.Windows.Forms.Application]::EnableVisualStyles()
+[System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
+
 # When launched hidden (double-click .cmd), hide the console window this process
 # inherited from cmd so only the settings dialog shows, no black box behind it.
 # A brief flash may remain while cmd + PowerShell start up. (Mirror of the block
@@ -601,108 +607,111 @@ $script:SuppressDayBgOpacity = $false   # guards the per-day opacity ValueChange
 # ------------------------------------------------------------------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "編輯行事曆行程"
-$form.Size = New-Object System.Drawing.Size(420, 520)
+$form.ClientSize = New-Object System.Drawing.Size(448, 508)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
 $form.MinimizeBox = $false
+$form.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+$form.BackColor = [System.Drawing.Color]::White
 
-# --- Step 2.1: date picker ---
+# --- Date picker (left column). Kept a touch smaller so it stays compact beside the
+# right-hand control groups. ---
 $calendar = New-Object System.Windows.Forms.MonthCalendar
-$calendar.Location = New-Object System.Drawing.Point(10, 10)
+$calendar.Location = New-Object System.Drawing.Point(12, 12)
 $calendar.MaxSelectionCount = 1
+$calendar.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 9)
 $form.Controls.Add($calendar)
 
-# --- Wallpaper size/position settings (uses the empty area right of the calendar) ---
+# --- Right column, group 1: wallpaper + fixed-schedule settings. 固定排程 sits directly
+# under 桌布設定 (same size) so the two global-settings entry points read as one group. ---
+$grpSettings = New-Object System.Windows.Forms.GroupBox
+$grpSettings.Text = "桌布 / 排程"
+$grpSettings.Location = New-Object System.Drawing.Point(256, 8)
+$grpSettings.Size = New-Object System.Drawing.Size(180, 96)
+$form.Controls.Add($grpSettings)
+
 $wallpaperSettingsButton = New-Object System.Windows.Forms.Button
 $wallpaperSettingsButton.Text = "桌布設定"
-$wallpaperSettingsButton.Location = New-Object System.Drawing.Point(250, 12)
-$wallpaperSettingsButton.Size = New-Object System.Drawing.Size(150, 32)
-$form.Controls.Add($wallpaperSettingsButton)
+$wallpaperSettingsButton.Location = New-Object System.Drawing.Point(14, 24)
+$wallpaperSettingsButton.Size = New-Object System.Drawing.Size(152, 30)
+$grpSettings.Controls.Add($wallpaperSettingsButton)
 
-$wallpaperSettingsHint = New-Object System.Windows.Forms.Label
-$wallpaperSettingsHint.Text = "設定月曆在桌布上的大小與位置"
-$wallpaperSettingsHint.Location = New-Object System.Drawing.Point(250, 50)
-$wallpaperSettingsHint.Size = New-Object System.Drawing.Size(155, 38)
-$wallpaperSettingsHint.ForeColor = [System.Drawing.Color]::Gray
-$form.Controls.Add($wallpaperSettingsHint)
+$fixedSchedButton = New-Object System.Windows.Forms.Button
+$fixedSchedButton.Text = "固定排程"
+$fixedSchedButton.Location = New-Object System.Drawing.Point(14, 58)
+$fixedSchedButton.Size = New-Object System.Drawing.Size(152, 30)
+$grpSettings.Controls.Add($fixedSchedButton)
 
-# --- Per-day background color (applies to the currently selected date) ---
-$dayBgLabel = New-Object System.Windows.Forms.Label
-$dayBgLabel.Text = "此日背景色:"
-$dayBgLabel.Location = New-Object System.Drawing.Point(250, 92)
-$dayBgLabel.Size = New-Object System.Drawing.Size(150, 18)
-$form.Controls.Add($dayBgLabel)
+# --- Right column, group 2: per-day background color for the selected date. ---
+$grpDayBg = New-Object System.Windows.Forms.GroupBox
+$grpDayBg.Text = "此日背景色"
+$grpDayBg.Location = New-Object System.Drawing.Point(256, 112)
+$grpDayBg.Size = New-Object System.Drawing.Size(180, 112)
+$form.Controls.Add($grpDayBg)
 
 $dayBgSwatch = New-Object System.Windows.Forms.Panel
-$dayBgSwatch.Location = New-Object System.Drawing.Point(250, 112)
-$dayBgSwatch.Size = New-Object System.Drawing.Size(26, 26)
+$dayBgSwatch.Location = New-Object System.Drawing.Point(14, 28)
+$dayBgSwatch.Size = New-Object System.Drawing.Size(28, 26)
 $dayBgSwatch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-$form.Controls.Add($dayBgSwatch)
+$grpDayBg.Controls.Add($dayBgSwatch)
 
 $dayBgSetButton = New-Object System.Windows.Forms.Button
 $dayBgSetButton.Text = "設定"
-$dayBgSetButton.Location = New-Object System.Drawing.Point(282, 111)
-$dayBgSetButton.Size = New-Object System.Drawing.Size(55, 28)
-$form.Controls.Add($dayBgSetButton)
+$dayBgSetButton.Location = New-Object System.Drawing.Point(48, 27)
+$dayBgSetButton.Size = New-Object System.Drawing.Size(56, 28)
+$grpDayBg.Controls.Add($dayBgSetButton)
 
 $dayBgClearButton = New-Object System.Windows.Forms.Button
 $dayBgClearButton.Text = "清除"
-$dayBgClearButton.Location = New-Object System.Drawing.Point(340, 111)
-$dayBgClearButton.Size = New-Object System.Drawing.Size(55, 28)
-$form.Controls.Add($dayBgClearButton)
+$dayBgClearButton.Location = New-Object System.Drawing.Point(108, 27)
+$dayBgClearButton.Size = New-Object System.Drawing.Size(56, 28)
+$grpDayBg.Controls.Add($dayBgClearButton)
 
 # Opacity (0-100 %) for the per-day background fill, folded into the AA of #AARRGGBB.
-# Compact "[numeric] %" layout to match the wallpaper dialog's opacity controls. Changing
-# it live-updates the selected day's saved color; the ValueChanged handler is guarded so
-# programmatic refreshes (Refresh-DayBgSwatch) don't re-save.
+# Changing it live-updates the selected day's saved color; the ValueChanged handler is
+# guarded so programmatic refreshes (Refresh-DayBgSwatch) don't re-save.
+$dayBgOpacityLabel = New-Object System.Windows.Forms.Label
+$dayBgOpacityLabel.Text = "不透明度"
+$dayBgOpacityLabel.Location = New-Object System.Drawing.Point(14, 68)
+$dayBgOpacityLabel.Size = New-Object System.Drawing.Size(66, 22)
+$grpDayBg.Controls.Add($dayBgOpacityLabel)
+
 $dayBgOpacity = New-Object System.Windows.Forms.NumericUpDown
-$dayBgOpacity.Location = New-Object System.Drawing.Point(250, 140)
-$dayBgOpacity.Size = New-Object System.Drawing.Size(48, 24)
+$dayBgOpacity.Location = New-Object System.Drawing.Point(82, 66)
+$dayBgOpacity.Size = New-Object System.Drawing.Size(52, 24)
 $dayBgOpacity.Minimum = 0
 $dayBgOpacity.Maximum = 100
 $dayBgOpacity.Value = 100
-$form.Controls.Add($dayBgOpacity)
-$dayBgOpacityLabel = New-Object System.Windows.Forms.Label
-$dayBgOpacityLabel.Text = "%"
-$dayBgOpacityLabel.Location = New-Object System.Drawing.Point(300, 143)
-$dayBgOpacityLabel.Size = New-Object System.Drawing.Size(20, 20)
-$form.Controls.Add($dayBgOpacityLabel)
+$grpDayBg.Controls.Add($dayBgOpacity)
 
-# --- Fixed (recurring) schedules: opens the independent-list manager dialog ---
-$fixedSchedButton = New-Object System.Windows.Forms.Button
-$fixedSchedButton.Text = "固定排程…"
-$fixedSchedButton.Location = New-Object System.Drawing.Point(250, 170)
-$fixedSchedButton.Size = New-Object System.Drawing.Size(150, 26)
-$form.Controls.Add($fixedSchedButton)
+$dayBgPctLabel = New-Object System.Windows.Forms.Label
+$dayBgPctLabel.Text = "%"
+$dayBgPctLabel.Location = New-Object System.Drawing.Point(138, 68)
+$dayBgPctLabel.Size = New-Object System.Drawing.Size(20, 22)
+$grpDayBg.Controls.Add($dayBgPctLabel)
 
+# --- Events area (full width, below the calendar / right-hand groups) ---
 $dateLabel = New-Object System.Windows.Forms.Label
-$dateLabel.Location = New-Object System.Drawing.Point(10, 200)
-$dateLabel.Size = New-Object System.Drawing.Size(380, 24)
-$dateLabel.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 11, [System.Drawing.FontStyle]::Bold)
+$dateLabel.Location = New-Object System.Drawing.Point(12, 234)
+$dateLabel.Size = New-Object System.Drawing.Size(424, 26)
+$dateLabel.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 12, [System.Drawing.FontStyle]::Bold)
 $form.Controls.Add($dateLabel)
-
-# --- Step 2.2: existing events list (with color swatch) + delete ---
-$eventsLabel = New-Object System.Windows.Forms.Label
-$eventsLabel.Text = "現有行程:"
-$eventsLabel.Location = New-Object System.Drawing.Point(10, 230)
-$eventsLabel.Size = New-Object System.Drawing.Size(100, 20)
-$form.Controls.Add($eventsLabel)
 
 # Discoverability hint: fixed-schedule occurrences show here as "[固定]"; double-clicking one
 # toggles just this date's done state (the rest of the recurrence is unaffected).
 $eventsHint = New-Object System.Windows.Forms.Label
-$eventsHint.Text = "([固定] 雙擊編輯本日已完成)"
-$eventsHint.Location = New-Object System.Drawing.Point(110, 232)
-$eventsHint.Size = New-Object System.Drawing.Size(280, 20)
+$eventsHint.Text = "本日行程（[固定] 為固定排程,雙擊可編輯本日已完成）"
+$eventsHint.Location = New-Object System.Drawing.Point(12, 262)
+$eventsHint.Size = New-Object System.Drawing.Size(424, 18)
 $eventsHint.ForeColor = [System.Drawing.Color]::Gray
 $form.Controls.Add($eventsHint)
 
 $listBox = New-Object System.Windows.Forms.ListBox
-$listBox.Location = New-Object System.Drawing.Point(10, 255)
-$listBox.Size = New-Object System.Drawing.Size(380, 130)
+$listBox.Location = New-Object System.Drawing.Point(12, 284)
+$listBox.Size = New-Object System.Drawing.Size(424, 150)
 $listBox.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
-$listBox.ItemHeight = 22
+$listBox.ItemHeight = 24
 $form.Controls.Add($listBox)
 
 # Owner-draw handler: paints a color swatch followed by the event text.
@@ -737,48 +746,25 @@ $listBox.Add_DrawItem({
     $e.DrawFocusRectangle()
 })
 
-$deleteButton = New-Object System.Windows.Forms.Button
-$deleteButton.Text = "刪除選取的行程"
-$deleteButton.Location = New-Object System.Drawing.Point(10, 390)
-$deleteButton.Size = New-Object System.Drawing.Size(150, 28)
-$form.Controls.Add($deleteButton)
-
-$editButton = New-Object System.Windows.Forms.Button
-$editButton.Text = "編輯選取的行程"
-$editButton.Location = New-Object System.Drawing.Point(170, 390)
-$editButton.Size = New-Object System.Drawing.Size(150, 28)
-$form.Controls.Add($editButton)
-
-# --- Step 2.3: add new event (with color picker) ---
-$newEventLabel = New-Object System.Windows.Forms.Label
-$newEventLabel.Text = "新增:"
-$newEventLabel.Location = New-Object System.Drawing.Point(10, 434)
-$newEventLabel.Size = New-Object System.Drawing.Size(35, 20)
-$form.Controls.Add($newEventLabel)
-
-$colorPreview = New-Object System.Windows.Forms.Panel
-$colorPreview.Location = New-Object System.Drawing.Point(50, 428)
-$colorPreview.Size = New-Object System.Drawing.Size(24, 24)
-$colorPreview.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-$colorPreview.BackColor = Convert-HexToColor $script:SelectedEventColor
-$form.Controls.Add($colorPreview)
-
-$colorButton = New-Object System.Windows.Forms.Button
-$colorButton.Text = "選色"
-$colorButton.Location = New-Object System.Drawing.Point(80, 426)
-$colorButton.Size = New-Object System.Drawing.Size(45, 28)
-$form.Controls.Add($colorButton)
-
-$textBox = New-Object System.Windows.Forms.TextBox
-$textBox.Location = New-Object System.Drawing.Point(130, 428)
-$textBox.Size = New-Object System.Drawing.Size(175, 24)
-$form.Controls.Add($textBox)
-
+# --- Action buttons (order: 新增 / 編輯 / 刪除, equal size). 新增 opens the same child
+# dialog as 編輯 (Show-EventEditDialog) instead of the old inline color/text row. ---
 $addButton = New-Object System.Windows.Forms.Button
 $addButton.Text = "新增"
-$addButton.Location = New-Object System.Drawing.Point(310, 426)
-$addButton.Size = New-Object System.Drawing.Size(80, 28)
+$addButton.Location = New-Object System.Drawing.Point(12, 444)
+$addButton.Size = New-Object System.Drawing.Size(132, 34)
 $form.Controls.Add($addButton)
+
+$editButton = New-Object System.Windows.Forms.Button
+$editButton.Text = "編輯"
+$editButton.Location = New-Object System.Drawing.Point(158, 444)
+$editButton.Size = New-Object System.Drawing.Size(132, 34)
+$form.Controls.Add($editButton)
+
+$deleteButton = New-Object System.Windows.Forms.Button
+$deleteButton.Text = "刪除"
+$deleteButton.Location = New-Object System.Drawing.Point(304, 444)
+$deleteButton.Size = New-Object System.Drawing.Size(132, 34)
+$form.Controls.Add($deleteButton)
 
 # ------------------------------------------------------------------
 # Behavior
@@ -886,6 +872,7 @@ function Show-WallpaperSettingsDialog {
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+    $dlg.BackColor = [System.Drawing.Color]::White
 
     $lblScale = New-Object System.Windows.Forms.Label
     $lblScale.Text = "縮放比例 (%)"
@@ -1181,18 +1168,19 @@ function Show-WallpaperSettingsDialog {
 # Modal dialog to edit an existing event's text, color and done state. Seeded from
 # $item ({text,color,done}); returns a new {text,color,done} PSCustomObject on OK, or
 # $null on cancel (or when the text is left blank, mirroring the "新增" empty-text guard).
-function Show-EventEditDialog($item) {
+function Show-EventEditDialog($item, [string]$titleText = "編輯行程") {
     # Working color state, mutated by the 選色 closure below (same pattern as Add-ColorRow).
     $st = @{ color = $item.color }
 
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "編輯行程"
+    $dlg.Text = $titleText
     $dlg.Size = New-Object System.Drawing.Size(370, 235)
     $dlg.StartPosition = 'CenterParent'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+    $dlg.BackColor = [System.Drawing.Color]::White
 
     $lblText = New-Object System.Windows.Forms.Label
     $lblText.Text = "行程內容"
@@ -1311,6 +1299,7 @@ function Show-FixedScheduleEditDialog($item) {
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+    $dlg.BackColor = [System.Drawing.Color]::White
 
     $lblText = New-Object System.Windows.Forms.Label
     $lblText.Text = "內容"
@@ -1603,6 +1592,7 @@ function Show-FixedSchedulesDialog {
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+    $dlg.BackColor = [System.Drawing.Color]::White
 
     $lblHint = New-Object System.Windows.Forms.Label
     $lblHint.Text = "獨立於一般行程的週期性排程,會顯示在每個月的對應日期。"
@@ -1709,16 +1699,6 @@ $fixedSchedButton.Add_Click({
     }
 })
 
-$colorButton.Add_Click({
-    $dlg = New-Object System.Windows.Forms.ColorDialog
-    $dlg.Color = $colorPreview.BackColor
-    $dlg.FullOpen = $true
-    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $script:SelectedEventColor = "#{0:X2}{1:X2}{2:X2}" -f $dlg.Color.R, $dlg.Color.G, $dlg.Color.B
-        $colorPreview.BackColor = $dlg.Color
-    }
-})
-
 $deleteButton.Add_Click({
     if ($listBox.SelectedIndex -lt 0) {
         [System.Windows.Forms.MessageBox]::Show("請先選取要刪除的行程。", "提示") | Out-Null
@@ -1766,6 +1746,7 @@ function Show-FixedOccurrenceDoneDialog($occ) {
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Microsoft JhengHei", 10)
+    $dlg.BackColor = [System.Drawing.Color]::White
 
     $lbl = New-Object System.Windows.Forms.Label
     $lbl.Text = "{0}　[固定] {1}" -f $occ.date, $occ.text
@@ -1862,21 +1843,23 @@ $editButton.Add_Click({ Edit-SelectedEvent })
 $listBox.Add_DoubleClick({ Edit-SelectedEvent })
 
 $addButton.Add_Click({
-    if ([string]::IsNullOrWhiteSpace($textBox.Text)) {
-        return
-    }
+    # 新增 reuses the same child dialog as 編輯 (seeded blank); returns $null on cancel or
+    # blank text (the dialog's existing empty-text guard).
+    $seed = [PSCustomObject]@{ text = ''; color = $script:SelectedEventColor; done = $false }
+    $newItem = Show-EventEditDialog $seed "新增行程"
+    if ($null -eq $newItem) { return }
     $dateKey = "{0:yyyy-MM-dd}" -f $script:SelectedDate
 
     $items = @()
     if ($script:CurrentMonthEvents.ContainsKey($dateKey)) {
         $items = @($script:CurrentMonthEvents[$dateKey])
     }
-    $newItem = [PSCustomObject]@{ text = $textBox.Text; color = $script:SelectedEventColor; done = $false }
     $items += $newItem
     $script:CurrentMonthEvents[$dateKey] = $items
+    # Remember the chosen color so the next 新增 seeds with it.
+    $script:SelectedEventColor = $newItem.color
 
     Save-MonthEvents $script:SelectedDate $script:CurrentMonthEvents
-    $textBox.Clear()
     Refresh-EventsList
     Invoke-WallpaperRefresh $script:SelectedDate
 })
